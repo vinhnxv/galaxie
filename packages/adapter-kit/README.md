@@ -26,9 +26,4 @@ helpers preserve the caller's prototype, depth, identifier and size boundaries;
 they do not define a replacement protocol. Provider resolution accepts an
 already-selected lease and passes credentials only to its per-call factory.
 
-The Pyodide and ADK Go hosts use `startModelTrace` for brokered `chat` spans.
-It projects validated text-only messages and uses core's opt-in, live labels
-and byte limit. Adapters decide when dispatch occurs and end the span before
-settling the lease.
-
 Licensed under Apache-2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE).

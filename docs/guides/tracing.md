@@ -259,11 +259,14 @@ trace-only `private-user` label of the kind used for root text. It bounds each
 encoded model text attribute to the smaller of 16 KiB and `payloadBytes` in
 UTF-8 after JSON escaping and omits an oversized attribute whole.
 
-A Pyodide start with possibly carried history offers no model text. This
-applies when the prepared executor has already run or restored the session
-or when the host checkpoint store returns stored history before dispatch.
-Model metadata and usage remain available. The text behavior of LangGraph.js
-and ADK JavaScript remains as before.
+Pyodide offers model text across the segments of a run only when this prepared
+executor saw it start on a fresh session. A used or lost session, a resume after
+reload, or a newer start on the same session makes the run ineligible. A
+checkpoint `get` or `list` that finds stored history during the start segment
+stops further text capture, including output if the model call is still in
+flight. Checkpoint reads for a pause or resume can be part of the same fresh
+run. Model metadata and usage remain available. LangGraph.js and ADK JavaScript
+keep their existing text behavior.
 
 These opted-in messages and arguments are verbatim: agent code can put tool
 results, URLs or error text inside them. They are not redacted. galaxie adds no

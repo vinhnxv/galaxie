@@ -14,8 +14,8 @@
       "gzip": 2900
     },
     "@galaxie-ai/adapter-kit/.": {
-      "minified": 9000,
-      "gzip": 3100
+      "minified": 6700,
+      "gzip": 2300
     },
     "@galaxie-ai/adapter-langgraph/.": {
       "minified": 32100,

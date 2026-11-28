@@ -8,7 +8,6 @@ export {
   parseJsonText,
   withinBridgeLimit,
 } from './framing.js';
-export { type BrokeredModelTrace, type ModelTraceReply, startModelTrace } from './model-trace.js';
 export { resolveProvider } from './providers.js';
 export { storageMarkerCode } from './storage-markers.js';
 export {

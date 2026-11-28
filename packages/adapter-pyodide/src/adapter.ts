@@ -1,12 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Nguyễn Xuân Vĩnh
 // SPDX-License-Identifier: Apache-2.0
 
-import {
-  type BrokeredModelTrace,
-  type ModelTraceReply,
-  resolveProvider,
-  startModelTrace,
-} from '@galaxie-ai/adapter-kit';
+import { resolveProvider } from '@galaxie-ai/adapter-kit';
 import {
   capabilityBindingPolicy,
   type ErrorCode,
@@ -48,6 +43,7 @@ import {
 } from './bridge.js';
 import { adkCheckpointValues, checkpointBytes, dspyCheckpointValues } from './checkpoints.js';
 import { adapterFailure, failureCode } from './errors.js';
+import { type BrokeredModelTrace, type ModelTraceReply, startModelTrace } from './model-trace.js';
 import type { LockedWheel, PythonFramework } from './runtime-files.js';
 import { GrowingOutput, outputText, toolCalls } from './tool-calls.js';
 
@@ -176,7 +172,6 @@ interface ActiveRun {
   readonly leases: Set<LeasedCall>;
   readonly checkpoints: Set<Promise<void>>;
   readonly streams: ExecutorEvent[];
-  readonly previouslyUsedSession: boolean;
   modelCalls: number;
   wake(): void;
   cancelled: boolean;
@@ -335,7 +330,8 @@ export function createPyodideAdapter(
       let disposed = false;
       const sessions = new Set<string>();
       const lostSessions = new Set<string>();
-      const restoredSessions = new Set<string>();
+      // A missing entry is a fresh session. Keep seen sessions even if their Worker is lost.
+      const modelTextRuns = new Map<string, RunRequest['runId'] | null>();
       const paused = new Map<string, () => void>();
       const reads = new Map<
         string,
@@ -420,11 +416,17 @@ export function createPyodideAdapter(
               const value = await services.checkpoints?.request(
                 checkpointBytes({ ...(message.payload as object), executor: executorId }, 'decode'),
               );
-              if (
+              const storedHistory =
                 (input.op === 'get' && value != null) ||
-                (input.op === 'list' && Array.isArray(value) && value.length > 0)
+                (input.op === 'list' && Array.isArray(value) && value.length > 0);
+              // A start may load earlier history. Pending and resume reads of a known
+              // session can instead contain the current run's own state.
+              if (
+                storedHistory &&
+                (!modelTextRuns.has(context.sessionId) ||
+                  (runContext && run.request.command.type === 'start'))
               )
-                restoredSessions.add(context.sessionId);
+                modelTextRuns.set(context.sessionId, null);
               if (
                 (framework === 'dspy' || framework === 'adk') &&
                 input.op === 'get' &&
@@ -581,9 +583,7 @@ export function createPyodideAdapter(
                 provider,
                 modelOptions,
                 input.messages,
-                () =>
-                  run.request.command.type === 'start' &&
-                  (run.previouslyUsedSession || restoredSessions.has(run.request.sessionId)),
+                () => modelTextRuns.get(run.request.sessionId) !== run.request.runId,
               );
               if (input.options.stream) {
                 let combined: AIMessageChunk | undefined;
@@ -764,8 +764,6 @@ export function createPyodideAdapter(
           try {
             if (disposed || active) throw adapterFailure('invalid');
             const command = request.command;
-            const previouslyUsedSession =
-              sessions.has(request.sessionId) || lostSessions.has(request.sessionId);
             if (command.type === 'resume') {
               const interaction = await pending(request.sessionId, restoredDataOptions(request));
               if (interaction?.interactionId !== command.interactionId)
@@ -792,6 +790,12 @@ export function createPyodideAdapter(
               },
               'result',
               (id) => {
+                const seenSession = modelTextRuns.has(request.sessionId);
+                if (command.type === 'start' || !seenSession)
+                  modelTextRuns.set(
+                    request.sessionId,
+                    command.type === 'start' && !seenSession ? request.runId : null,
+                  );
                 run = {
                   id,
                   request,
@@ -799,7 +803,6 @@ export function createPyodideAdapter(
                   leases: new Set(),
                   checkpoints: new Set(),
                   streams: [],
-                  previouslyUsedSession,
                   modelCalls: 0,
                   wake: () => wake(),
                   cancelled: false,

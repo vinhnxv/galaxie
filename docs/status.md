@@ -47,10 +47,12 @@ behavior and the ADR-0012 guarantees are unchanged. Collector mapping, backend
 request and response readback, exporter limits and evaluator behavior are
 unmeasured for eligible root text. This change did not run the live stack.
 
-[ADR-0033](adr/0033-brokered-node-and-model-spans.md) defines host-side model
-spans and spans for explicitly reported LangGraph Python and ADK Go steps
-(`galaxie-d53.8`, `galaxie-d53.9`). Implementation and backend readback remain
-follow-up work.
+Part (a) of [ADR-0033](adr/0033-brokered-node-and-model-spans.md) is implemented.
+The shared Pyodide host path and the ADK Go host record `chat` spans for
+brokered model calls. In-memory tests exercise LangGraph Python through a
+scripted Worker and ADK Go through a scripted Worker and the reference WASM.
+Python node spans, Go agent-step spans (`galaxie-d53.8`, `galaxie-d53.9`) and
+backend readback remain follow-up work.
 
 The tracing-sink spike's score, browser and coverage result writers now use its
 local JSON serializer. Offline tests preserve all thirteen committed result

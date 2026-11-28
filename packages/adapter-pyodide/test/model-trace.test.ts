@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Nguyễn Xuân Vĩnh
 // SPDX-License-Identifier: Apache-2.0
 
-import type { ModelCall, RunTrace, TraceResult, TraceStep } from '@galaxie-ai/core';
+import type { ModelCall, RunTrace, TraceResult } from '@galaxie-ai/core';
 import type { BaseChatModel } from '@langchain/core/language_models/chat_models';
 import { AIMessage } from '@langchain/core/messages';
 import { expect, test, vi } from 'vitest';
-import { startModelTrace } from '../src/index.js';
+import { startModelTrace } from '../src/model-trace.js';
 
 const route = { providerId: 'host-provider', destination: 'user-device' } as const;
 const lease: ModelCall = {
@@ -123,16 +123,26 @@ test('does not read message text when recording is disabled or withheld', () => 
   expect(content).not.toHaveBeenCalled();
 });
 
-test('ignores recorder failures at start and end', () => {
-  const provider = {} as BaseChatModel;
-  const fail = (): never => {
-    throw new Error('recorder failure');
-  };
-  expect(
-    startModelTrace({ recordsText: true, start: fail }, lease, provider, {}, []),
-  ).toBeUndefined();
-  const start = (_step: TraceStep) => ({ end: fail });
-  const span = startModelTrace({ recordsText: true, start }, lease, provider, {}, []);
-  expect(span).toBeDefined();
-  expect(() => span?.end({ reply: new AIMessage('ok'), usage: undefined })).not.toThrow();
+test.each([
+  ['fallback', { model_name: false, model: 'named-response' }, 'named-response'],
+  ['invalid names', { model_name: 3, model: true }, undefined],
+  [
+    'throwing getter',
+    {
+      get model_name(): never {
+        throw new Error('response detail');
+      },
+    },
+    undefined,
+  ],
+] as const)('settles a successful span with %s response metadata', (_kind, metadata, name) => {
+  const { trace, end } = recorder(false);
+  const span = startModelTrace(trace, lease, {} as BaseChatModel, {}, []);
+  span?.end({ reply: { content: 'reply', response_metadata: metadata }, usage: undefined });
+  expect(end).toHaveBeenCalledExactlyOnceWith({
+    status: 'ok',
+    route,
+    outputSafetyOutcome: 'allowed',
+    ...(name === undefined ? {} : { responseModel: name }),
+  });
 });

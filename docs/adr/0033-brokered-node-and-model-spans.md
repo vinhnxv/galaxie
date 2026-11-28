@@ -91,9 +91,12 @@ data label or exporter dependency.
   uses `third-party` even if the model runs locally. The host declares the
   least-trusted final destination for collector fan-out. These checks preserve
   ADR-0012 A4. Model text uses the live run labels without the additional
-  trace-only root classifications in ADR-0032. A Pyodide start that may carry
-  earlier session history offers no text, including after a stored checkpoint
-  is read before dispatch.
+  trace-only root classifications in ADR-0032. Pyodide offers text across a
+  run's segments only if this prepared executor saw it start on a fresh session
+  and it is still the latest run started on that session. Stored history found
+  by a checkpoint read during the start segment stops further writes for the
+  run, including output from an in-flight call. Reads for a pause or resume
+  of the same run can include that run's own history.
 
 The capability broker still emits capability spans. Backend classification and
 any mapping to vendor fields stay with the host collector.

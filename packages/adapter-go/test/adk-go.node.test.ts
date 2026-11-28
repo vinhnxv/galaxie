@@ -19,7 +19,14 @@ import { createMockLatch, MockChatModel } from '../../models/src/mock.js';
 import { adapterFailure } from '../src/errors.js';
 import { createGoAdapter, type GoAgent } from '../src/index.js';
 import { MAX_DELTA_LENGTH } from '../src/stream.js';
-import { collect, FakeGoWorker, failResult, okResult, type Program } from './support-go.js';
+import {
+  collect,
+  FakeGoWorker,
+  failResult,
+  okResult,
+  type Program,
+  pausedResult,
+} from './support-go.js';
 
 const agent: GoAgent = {
   wasm: { url: 'http://127.0.0.1/go/agent.wasm', sha256: 'a'.repeat(64), bytes: 1024 },
@@ -71,6 +78,7 @@ async function harness(
     readonly safety?: NonNullable<Parameters<typeof createRuntime>[0]['outputSafety']>;
     readonly traceText?: boolean;
     readonly budgets?: RuntimeOptions['budgets'];
+    readonly credential?: string;
   } = {},
 ) {
   const worker = new FakeGoWorker(program, workerOptions);
@@ -106,12 +114,21 @@ async function harness(
     ...(streaming.traceText ? { developmentTraceText: { destination: 'user-device' } } : {}),
     ...(streaming.budgets === undefined ? {} : { budgets: streaming.budgets }),
   });
+  const credential = streaming.credential;
+  const hostModel =
+    credential === undefined
+      ? model
+      : (options: { credential: string }) => {
+          expect(options.credential).toBe(credential);
+          return model;
+        };
   const instance = await runtime.create(definition, {
     principalScope: 'fixture',
     agent: streaming.stream ? { ...agent, stream: true } : agent,
-    services: { chatModels: { mock: model } },
+    services: { chatModels: { mock: hostModel } },
     models: {
-      providers: { mock: provider },
+      providers: { mock: credential === undefined ? provider : { ...provider, credential: true } },
+      ...(credential === undefined ? {} : { getCredential: () => credential }),
       roles: {
         answer: { providers: ['mock'], allow: ['in-browser'], maxTokens: 100 },
         summary: { providers: ['mock'], allow: ['in-browser'], maxTokens: 37 },
@@ -791,6 +808,159 @@ function expectCancelledChat(
   expect(chats[0]?.attributes).not.toHaveProperty(['gen_ai.output.messages']);
 }
 
+test('disposing the Go instance closes one in-flight model span as cancelled', async () => {
+  const wait = createMockLatch();
+  const { instance, runtime, chats } = await harness(
+    async (api) => {
+      void api.call('model', modelPayload('slow')).catch(() => undefined);
+      await api.cancelled;
+      return failResult('cancelled');
+    },
+    { slow: { id: 'a', text: 'late reply', wait } },
+  );
+  try {
+    const { runId } = await instance.start({ prompt: 'slow' });
+    const events = collect(instance.events(runId));
+    await wait.entered;
+    await instance.dispose();
+    expect(last(await events)?.type).toBe('cancelled');
+    wait.release();
+    expectCancelledChat(chats());
+  } finally {
+    wait.release();
+    await runtime.dispose();
+  }
+});
+
+test.each(['output', 'interaction'] as const)(
+  'closes an in-flight Go span as an error when the segment yields %s',
+  async (terminal) => {
+    const wait = createMockLatch();
+    const { instance, runtime, chats, exporter } = await harness(
+      async (api) => {
+        void api.call('model', modelPayload('slow')).catch(() => undefined);
+        await wait.entered;
+        return terminal === 'output' ? okResult('done') : pausedResult();
+      },
+      {
+        slow: {
+          id: 'a',
+          text: 'late reply',
+          wait,
+          usage: { input_tokens: 3, output_tokens: 2, total_tokens: 5 },
+        },
+      },
+      {},
+      undefined,
+      undefined,
+      { traceText: true },
+    );
+    try {
+      const { runId } = await instance.start({ prompt: 'slow' });
+      for await (const event of instance.events(runId)) {
+        if (event.type === terminal || event.type === 'error') break;
+      }
+      await vi.waitFor(() => {
+        const root = exporter
+          .getFinishedSpans()
+          .find((span) => span.name.startsWith('invoke_agent'));
+        expect(root?.attributes['galaxie.run.status']).toBe(
+          terminal === 'output' ? 'succeeded' : 'waiting_input',
+        );
+      });
+      expect(chats()).toHaveLength(1);
+      expect(chats()[0]?.attributes).toMatchObject({
+        'galaxie.step.status': 'error',
+        'error.type': 'GalaxieError',
+      });
+      wait.release();
+      await Promise.resolve();
+      expect(chats()).toHaveLength(1);
+      expect(chats()[0]?.attributes).not.toHaveProperty(['gen_ai.usage.input_tokens']);
+      expect(chats()[0]?.attributes).not.toHaveProperty(['gen_ai.output.messages']);
+    } finally {
+      wait.release();
+      await runtime.dispose();
+    }
+  },
+);
+
+test.each([
+  ['start', 'success'],
+  ['end', 'success'],
+  ['start', 'failure'],
+  ['end', 'failure'],
+] as const)(
+  'keeps Go lease settlement on a recorder %s error after provider %s',
+  async (at, outcome) => {
+    const worker = new FakeGoWorker(async (api) => {
+      try {
+        await api.call('model', modelPayload('hello'));
+        return okResult('done');
+      } catch (error) {
+        return failResult((error as Error).message);
+      }
+    });
+    const model = new MockChatModel({
+      hello:
+        outcome === 'failure'
+          ? { error: new Error('provider failure') }
+          : {
+              id: 'a',
+              text: 'reply',
+              usage: { input_tokens: 3, output_tokens: 2, total_tokens: 5 },
+            },
+    });
+    const end = vi.fn<ModelCall['end']>();
+    const fail = vi.fn<ModelCall['fail']>();
+    const lease: ModelCall = {
+      providerId: 'mock',
+      destination: 'in-browser',
+      maxTokens: 100,
+      outputSafetyOutcome: 'unset',
+      checkOutput: async () => {},
+      end,
+      fail,
+    };
+    const fault = (): never => {
+      throw new Error('recorder failure');
+    };
+    const start = vi.fn(at === 'start' ? fault : () => ({ end: fault }));
+    const signal = new AbortController().signal;
+    const prepared = await createGoAdapter({ createWorker: () => worker }).prepare(
+      agent,
+      { chatModels: { mock: model } },
+      { signal },
+    );
+    const request: RunRequest = {
+      runId: 'run' as RunRequest['runId'],
+      sessionId: 'session' as RunRequest['sessionId'],
+      command: { type: 'start', input: { prompt: 'hello' } },
+      signal,
+      trace: { recordsText: true, start },
+      capabilities: { call: vi.fn() },
+      models: { begin: async () => lease },
+      limits: { steps: 10 },
+    };
+    try {
+      const events: ExecutorEvent[] = [];
+      for await (const event of prepared.run(request)) events.push(event);
+      expect(start).toHaveBeenCalledOnce();
+      if (outcome === 'success') {
+        expect(events.at(-1)).toMatchObject({ type: 'output', output: 'done' });
+        expect(end).toHaveBeenCalledExactlyOnceWith({ inputTokens: 3, outputTokens: 2 });
+        expect(fail).not.toHaveBeenCalled();
+      } else {
+        expect(events.at(-1)).toMatchObject({ type: 'error' });
+        expect(fail).toHaveBeenCalledOnce();
+        expect(end).not.toHaveBeenCalled();
+      }
+    } finally {
+      await prepared.dispose();
+    }
+  },
+);
+
 test.each(['provider', 'blocked', 'budget'] as const)(
   'settles a dispatched model span before the %s run failure',
   async (failure) => {
@@ -861,7 +1031,8 @@ test.each(['provider', 'blocked', 'budget'] as const)(
 
 test('projects checked Go model text and omits each over-budget attribute whole', async () => {
   const long = '😀\\"'.repeat(100);
-  const { instance, runtime, chats } = await harness(
+  const credential = 'ADK_GO_HOST_CREDENTIAL_CANARY';
+  const { instance, runtime, chats, exporter } = await harness(
     async (api) => {
       await api.call('model', modelPayload(long));
       const tools = [
@@ -910,7 +1081,7 @@ test('projects checked Go model text and omits each over-budget attribute whole'
       }));
       Object.assign(model, { getLsParams });
     },
-    { traceText: true, budgets: { payloadBytes: 256 } },
+    { traceText: true, budgets: { payloadBytes: 256 }, credential },
   );
   try {
     const { runId } = await instance.start({ prompt: 'short' });
@@ -937,6 +1108,7 @@ test('projects checked Go model text and omits each over-budget attribute whole'
     expect(serializeSpans(chats())).not.toMatch(
       /INPUT_ARGUMENT_CANARY|OUTPUT_ARGUMENT_CANARY|TOOL_ROLE_CANARY/,
     );
+    expect(serializeSpans(exporter.getFinishedSpans())).not.toContain(credential);
     expect(short?.attributes).not.toHaveProperty(['gen_ai.usage.input_tokens']);
     expect(short?.attributes).not.toHaveProperty(['gen_ai.usage.output_tokens']);
   } finally {

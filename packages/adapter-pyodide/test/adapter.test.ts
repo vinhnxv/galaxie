@@ -92,11 +92,13 @@ const preparation = {
 function setup(
   workers: FixtureWorker[],
   framework?: 'pydantic-ai' | 'dspy' | 'adk',
+  onWorker?: (worker: FixtureWorker, index: number) => void,
 ): ReturnType<typeof createPyodideAdapter> {
   return createPyodideAdapter({
     ...(framework === undefined ? {} : { framework }),
     createWorker: () => {
       const worker = new FixtureWorker();
+      onWorker?.(worker, workers.length);
       workers.push(worker);
       return worker;
     },
@@ -208,6 +210,7 @@ async function traceHarness(
   options: {
     readonly provider?: PyodideChatModel;
     readonly checkpoints?: PyodideServices['checkpoints'];
+    readonly onWorker?: (worker: FixtureWorker, index: number) => void;
     readonly useTracer?: boolean;
     readonly runtime?: Pick<
       RuntimeOptions,
@@ -220,7 +223,7 @@ async function traceHarness(
   const { exporter, provider: tracerProvider } = createSpanRecorder();
   const runtime = createRuntime({
     appId: 'python-model-trace',
-    executors: [setup(workers)],
+    executors: [setup(workers, undefined, options.onWorker)],
     outputSafety: () => 'allow',
     ...(options.useTracer === false ? {} : { tracerProvider }),
     ...options.runtime,
@@ -296,7 +299,7 @@ async function traceHarness(
     for await (const event of instance.events(runId)) events.push(event);
     return events;
   };
-  return { worker, chatModels, instance, dispose, run, spans, chats, roots };
+  return { worker, workers, chatModels, instance, dispose, run, spans, chats, roots };
 }
 
 test('records the brokered model call under the segment root with validated usage', async () => {
@@ -473,6 +476,113 @@ test.each(['cancel', 'dispose', 'worker loss'] as const)(
       expect(chats()[0]?.attributes).not.toHaveProperty(['gen_ai.output.messages']);
     } finally {
       await dispose();
+    }
+  },
+);
+
+test.each(['output', 'interaction'] as const)(
+  'closes an in-flight Pyodide span as an error when the segment yields %s',
+  async (terminal) => {
+    const entered = Promise.withResolvers<void>();
+    const delayed = Promise.withResolvers<AIMessageChunk>();
+    const provider = model();
+    vi.mocked(provider.invoke).mockImplementation(() => {
+      entered.resolve();
+      return delayed.promise;
+    });
+    const { worker, instance, chats, roots, dispose } = await traceHarness({
+      provider,
+      runtime: traceText,
+    });
+    modelRoundTrip(worker);
+    const handle = worker.handle;
+    worker.handle = (message) => {
+      if (message.kind === 'request' && message.op === 'run') {
+        void entered.promise.then(() => {
+          if (terminal === 'interaction') worker.pendingData = tracePending();
+          worker.emit(
+            success(
+              message,
+              terminal === 'output' ? { output: 'done' } : { interrupted: true },
+              'result',
+            ),
+          );
+        });
+      }
+      handle?.(message);
+    };
+    try {
+      const { runId } = await instance.start({ question: 'capital' });
+      for await (const event of instance.events(runId)) {
+        if (event.type === terminal || event.type === 'error') break;
+      }
+      await vi.waitFor(() =>
+        expect(roots()[0]?.attributes['galaxie.run.status']).toBe(
+          terminal === 'output' ? 'succeeded' : 'waiting_input',
+        ),
+      );
+      expect(chats()).toHaveLength(1);
+      expect(chats()[0]?.attributes).toMatchObject({
+        'galaxie.step.status': 'error',
+        'error.type': 'GalaxieError',
+      });
+      delayed.resolve(
+        new AIMessageChunk<StandardMessageStructure>({
+          content: 'late reply',
+          usage_metadata: { input_tokens: 3, output_tokens: 2, total_tokens: 5 },
+        }),
+      );
+      await Promise.resolve();
+      expect(chats()).toHaveLength(1);
+      expect(chats()[0]?.attributes).not.toHaveProperty(['gen_ai.usage.input_tokens']);
+      expect(chats()[0]?.attributes).not.toHaveProperty(['gen_ai.output.messages']);
+    } finally {
+      delayed.resolve(new AIMessageChunk('late reply'));
+      await dispose();
+    }
+  },
+);
+
+test.each([
+  ['start', 'success'],
+  ['end', 'success'],
+  ['start', 'failure'],
+  ['end', 'failure'],
+] as const)(
+  'keeps Pyodide lease settlement on a recorder %s error after provider %s',
+  async (at, outcome) => {
+    vi.stubGlobal('fetch', async () => new Response('def create_agent(): pass'));
+    const workers: FixtureWorker[] = [];
+    const provider = model();
+    if (outcome === 'failure')
+      vi.mocked(provider.invoke).mockRejectedValue(new Error('provider failure'));
+    const { request: run, lease } = request();
+    const fail = (): never => {
+      throw new Error('recorder failure');
+    };
+    const start = vi.fn(at === 'start' ? fail : () => ({ end: fail }));
+    const prepared = await setup(workers).prepare(
+      descriptor,
+      { chatModels: { model: provider } },
+      preparation,
+    );
+    const worker = workers[0];
+    if (worker === undefined) throw new Error('Missing fixture Worker.');
+    modelRoundTrip(worker);
+    try {
+      const events = await collect(prepared.run({ ...run, trace: { recordsText: true, start } }));
+      expect(start).toHaveBeenCalledOnce();
+      if (outcome === 'success') {
+        expect(events.at(-1)).toMatchObject({ type: 'output' });
+        expect(lease.end).toHaveBeenCalledExactlyOnceWith({ inputTokens: 3, outputTokens: 2 });
+        expect(lease.fail).not.toHaveBeenCalled();
+      } else {
+        expect(events.at(-1)).toMatchObject({ type: 'error' });
+        expect(lease.fail).toHaveBeenCalledOnce();
+        expect(lease.end).not.toHaveBeenCalled();
+      }
+    } finally {
+      await prepared.dispose();
     }
   },
 );
@@ -710,7 +820,7 @@ test('omits each over-limit model text attribute but keeps a short call in the s
   }
 });
 
-test('withholds model text after a private capability result and on the next start with public labels', async () => {
+test('withholds model text across a later run on the same session as a private capability result', async () => {
   const { worker, instance, run, chats, roots, dispose } = await traceHarness({
     runtime: traceText,
   });
@@ -721,11 +831,12 @@ test('withholds model text after a private capability result and on the next sta
     modelRoundTrip(worker, true, {}, history);
     expect((await run()).at(-1)).toMatchObject({ type: 'output' });
     expect(instance.getSnapshot().run?.labels).toContain('private-user');
-    modelRoundTrip(worker, false, {}, history);
-    expect((await run()).at(-1)).toMatchObject({ type: 'output' });
+    pausingModelRoundTrip(worker, history);
+    const { runId } = await instance.start({ question: 'capital' });
+    await submitPause(instance, runId, true);
     expect(instance.getSnapshot().run?.labels).toEqual(['public']);
-    expect(chats()).toHaveLength(2);
-    expect(roots()).toHaveLength(2);
+    expect(chats()).toHaveLength(3);
+    expect(roots()).toHaveLength(3);
     for (const span of chats()) {
       expectNoModelText(span.attributes);
       expect(span.attributes['gen_ai.usage.input_tokens']).toBe(3);
@@ -735,8 +846,55 @@ test('withholds model text after a private capability result and on the next sta
   }
 });
 
-test('withholds model text on a new start when a checkpoint read returns stored history', async () => {
-  const request = vi.fn(async (value: unknown) => ({
+const tracePending = (): unknown => ({
+  interrupts: [{ id: 'pending-id', value: interactionRequest }],
+});
+
+function pausingModelRoundTrip(worker: FixtureWorker, messages?: ModelPayload['messages']): void {
+  modelRoundTrip(worker, false, {}, messages);
+  const handle = worker.handle;
+  let segment: Extract<BridgeMessage, { kind: 'request' }> | undefined;
+  worker.handle = (message) => {
+    if (message.kind === 'request' && message.op === 'run') segment = message;
+    if (message.kind === 'response' && message.op === 'model' && message.ok && segment) {
+      if ((segment.payload as { resume?: unknown }).resume === undefined) {
+        worker.pendingData = tracePending();
+        worker.emit(success(segment, { interrupted: true }, 'result'));
+        return;
+      }
+      worker.pendingData = { interrupts: [] };
+    }
+    handle?.(message);
+  };
+}
+
+async function submitPause(
+  instance: Awaited<ReturnType<typeof traceHarness>>['instance'],
+  runId: RunRequest['runId'],
+  payload: string | boolean,
+): Promise<void> {
+  let interaction: Extract<RunEvent, { type: 'interaction' }>['interaction'] | undefined;
+  for await (const event of instance.events(runId)) {
+    if (event.type === 'interaction') {
+      interaction = event.interaction;
+      break;
+    }
+  }
+  if (interaction === undefined) throw new Error('The fixture did not pause.');
+  expect(
+    await instance.dispatch({
+      ...interaction,
+      instanceId: instance.instanceId,
+      runId,
+      action: 'submit',
+      payload,
+    }),
+  ).toMatchObject({ status: 'accepted' });
+  expect((await collect(instance.events(runId))).at(-1)).toMatchObject({ type: 'output' });
+}
+
+function traceCheckpoint(value: unknown) {
+  return {
     sessionId: (value as { sessionId: string }).sessionId,
     id: 'saved-checkpoint',
     namespace: '',
@@ -745,38 +903,248 @@ test('withholds model text on a new start when a checkpoint read returns stored 
     metadata: { type: 'bytes', bytes: new Uint8Array() },
     writes: [],
     parentWrites: [],
-  }));
+  };
+}
+
+function readTraceCheckpoint(
+  worker: FixtureWorker,
+  parent: Extract<BridgeMessage, { kind: 'request' }>,
+  op: 'get' | 'list',
+): void {
+  worker.emit({
+    v: BRIDGE_VERSION,
+    kind: 'request',
+    id: `${parent.id}/checkpoint`,
+    op: 'checkpoint',
+    payload: { op, sessionId: (parent.payload as { threadId: string }).threadId, namespace: '' },
+  });
+}
+
+test.each([
+  ['get', true],
+  ['list', true],
+  ['list', false],
+] as const)(
+  'checks stored history from a checkpoint %s with history present = %s',
+  async (op, found) => {
+    const request = vi.fn(async (value: unknown) => {
+      const tuple = traceCheckpoint(value);
+      return op === 'get' ? tuple : found ? [tuple] : [];
+    });
+    const { worker, run, chats, dispose } = await traceHarness({
+      checkpoints: { request },
+      runtime: traceText,
+    });
+    try {
+      modelRoundTrip(worker);
+      const handle = worker.handle;
+      let start: BridgeMessage | undefined;
+      worker.handle = (message) => {
+        if (message.kind === 'request' && message.op === 'run') {
+          start = message;
+          readTraceCheckpoint(worker, message, op);
+        } else if (
+          message.kind === 'response' &&
+          message.op === 'checkpoint' &&
+          message.ok &&
+          start
+        )
+          handle?.(start);
+        else handle?.(message);
+      };
+      expect((await run()).at(-1)).toMatchObject({ type: 'output' });
+      expect(request).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ op }));
+      expect(chats()).toHaveLength(1);
+      if (found) expectNoModelText(chats()[0]?.attributes);
+      else expect(chats()[0]?.attributes).toHaveProperty(['gen_ai.input.messages']);
+      expect(chats()[0]?.attributes['gen_ai.usage.input_tokens']).toBe(3);
+    } finally {
+      await dispose();
+    }
+  },
+);
+
+test.each(['fresh', 'stored history before pause'] as const)(
+  'uses the run eligibility across a pause with %s',
+  async (source) => {
+    const checkpoint = vi.fn(async (value: unknown) => traceCheckpoint(value));
+    const { worker, instance, chats, dispose } = await traceHarness({
+      checkpoints: { request: checkpoint },
+      runtime: traceText,
+    });
+    const storedHistory = source !== 'fresh';
+    try {
+      pausingModelRoundTrip(worker);
+      const handle = worker.handle;
+      worker.pendingAutomatically = false;
+      let awaitingCheckpoint: Extract<BridgeMessage, { kind: 'request' }> | undefined;
+      worker.handle = (message) => {
+        if (message.kind === 'request' && (message.op === 'pending' || message.op === 'run')) {
+          const resuming = (message.payload as { resume?: unknown }).resume !== undefined;
+          if (message.op === 'pending' || resuming || storedHistory) {
+            awaitingCheckpoint = message;
+            readTraceCheckpoint(worker, message, 'get');
+            return;
+          }
+        } else if (
+          message.kind === 'response' &&
+          message.op === 'checkpoint' &&
+          awaitingCheckpoint
+        ) {
+          expect(message.ok).toBe(true);
+          const parent = awaitingCheckpoint;
+          awaitingCheckpoint = undefined;
+          if (parent.op === 'pending') worker.emit(success(parent, worker.pendingData));
+          else if ((parent.payload as { resume?: unknown }).resume !== undefined) handle?.(parent);
+          else {
+            worker.pendingData = tracePending();
+            worker.emit(success(parent, { interrupted: true }, 'result'));
+          }
+          return;
+        }
+        handle?.(message);
+      };
+      const { runId } = await instance.start({ question: 'capital' });
+      await submitPause(instance, runId, true);
+      expect(instance.getSnapshot().run?.labels).toEqual(['public']);
+      expect(checkpoint.mock.calls.length).toBeGreaterThanOrEqual(3);
+      expect(chats()).toHaveLength(storedHistory ? 1 : 2);
+      for (const { attributes } of chats()) {
+        if (storedHistory) expectNoModelText(attributes);
+        else {
+          expect(attributes).toHaveProperty(['gen_ai.input.messages']);
+          expect(attributes).toHaveProperty(['gen_ai.output.messages']);
+        }
+      }
+    } finally {
+      await dispose();
+    }
+  },
+);
+
+test.each(['immediately', 'after a failed reboot'] as const)(
+  'withholds model text when the Worker is lost and the same session starts again %s',
+  async (restart) => {
+    const failedReboot = restart === 'after a failed reboot';
+    const { worker, workers, run, chats, dispose } = await traceHarness({
+      runtime: traceText,
+      onWorker: (created, index) => {
+        if (failedReboot && index === 1) {
+          created.bootAutomatically = false;
+          created.handle = (message) => {
+            if (message.kind === 'request' && message.op === 'boot')
+              created.emit(failure(message, 'unavailable'));
+          };
+        } else modelRoundTrip(created);
+      },
+    });
+    try {
+      expect((await run()).at(-1)).toMatchObject({ type: 'output' });
+      for (const listener of worker.errors) listener();
+      if (failedReboot) expect((await run()).at(-1)).toMatchObject({ type: 'error' });
+      expect((await run()).at(-1)).toMatchObject({ type: 'output' });
+      expect(workers).toHaveLength(failedReboot ? 3 : 2);
+      expect(chats()).toHaveLength(2);
+      expect(chats()[0]?.attributes).toHaveProperty(['gen_ai.input.messages']);
+      expectNoModelText(chats()[1]?.attributes);
+    } finally {
+      await dispose();
+    }
+  },
+);
+
+test.each([
+  'on an executor that did not see the start',
+  'after a newer start on the same session',
+] as const)('withholds model text on resume %s with a text-enabled recorder', async (prior) => {
+  vi.stubGlobal('fetch', async () => new Response('def create_agent(): pass'));
+  const workers: FixtureWorker[] = [];
+  const prepared = await setup(workers).prepare(
+    descriptor,
+    { chatModels: { model: model() } },
+    preparation,
+  );
+  const worker = workers[0];
+  if (worker === undefined) throw new Error('Missing fixture Worker.');
+  const { request: run } = request();
+  const end = vi.fn();
+  const start = vi.fn(() => ({ end }));
+  const trace = { recordsText: true, start };
+  const newerStart = prior === 'after a newer start on the same session';
+  try {
+    if (newerStart) {
+      pausingModelRoundTrip(worker);
+      expect((await collect(prepared.run({ ...run, trace }))).at(-1)).toMatchObject({
+        type: 'interaction',
+      });
+      modelRoundTrip(worker);
+      expect(
+        (await collect(prepared.run({ ...run, trace, runId: 'newer' as RunRequest['runId'] }))).at(
+          -1,
+        ),
+      ).toMatchObject({ type: 'output' });
+      expect(start).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({ input: expect.any(Array) }),
+      );
+      expect(start).toHaveBeenNthCalledWith(
+        2,
+        expect.not.objectContaining({ input: expect.anything() }),
+      );
+    } else {
+      worker.pendingData = tracePending();
+      modelRoundTrip(worker);
+    }
+    const resume = {
+      type: 'resume',
+      interactionId: 'pending-id',
+      action: 'submit',
+      payload: true,
+    } as RunRequest['command'];
+    expect((await collect(prepared.run({ ...run, trace, command: resume }))).at(-1)).toMatchObject({
+      type: 'output',
+    });
+    expect(start).toHaveBeenCalledTimes(newerStart ? 3 : 1);
+    expect(start).toHaveBeenLastCalledWith(
+      expect.not.objectContaining({ input: expect.anything() }),
+    );
+    expect(end).toHaveBeenLastCalledWith(
+      expect.not.objectContaining({ output: expect.anything() }),
+    );
+  } finally {
+    await prepared.dispose();
+  }
+});
+
+test('keeps model input and omits output when stored history is found during the call', async () => {
+  const provider = model();
+  const entered = Promise.withResolvers<void>();
+  const delayed = Promise.withResolvers<AIMessageChunk>();
+  vi.mocked(provider.invoke).mockImplementation(() => {
+    entered.resolve();
+    return delayed.promise;
+  });
   const { worker, run, chats, dispose } = await traceHarness({
-    checkpoints: { request },
+    provider,
+    checkpoints: { request: async (value) => traceCheckpoint(value) },
     runtime: traceText,
   });
   try {
     modelRoundTrip(worker);
     const handle = worker.handle;
-    let start: BridgeMessage | undefined;
     worker.handle = (message) => {
       if (message.kind === 'request' && message.op === 'run') {
-        start = message;
-        worker.emit({
-          v: BRIDGE_VERSION,
-          kind: 'request',
-          id: `${message.id}/checkpoint`,
-          op: 'checkpoint',
-          payload: {
-            op: 'get',
-            sessionId: (message.payload as { threadId: string }).threadId,
-            namespace: '',
-          },
-        });
-      } else if (message.kind === 'response' && message.op === 'checkpoint' && message.ok && start)
-        handle?.(start);
-      else handle?.(message);
+        void entered.promise.then(() => readTraceCheckpoint(worker, message, 'get'));
+      } else if (message.kind === 'response' && message.op === 'checkpoint') {
+        expect(message.ok).toBe(true);
+        delayed.resolve(new AIMessageChunk('late reply'));
+      }
+      handle?.(message);
     };
     expect((await run()).at(-1)).toMatchObject({ type: 'output' });
-    expect(request).toHaveBeenCalledOnce();
     expect(chats()).toHaveLength(1);
-    expectNoModelText(chats()[0]?.attributes);
-    expect(chats()[0]?.attributes['gen_ai.usage.input_tokens']).toBe(3);
+    expect(chats()[0]?.attributes).toHaveProperty(['gen_ai.input.messages']);
+    expect(chats()[0]?.attributes).not.toHaveProperty(['gen_ai.output.messages']);
   } finally {
     await dispose();
   }
@@ -786,47 +1154,19 @@ test.each(['submitted', 'restored'] as const)(
   'uses the resumed segment root and withholds %s model text',
   async (source) => {
     const { worker, instance, chats, roots, dispose } = await traceHarness({ runtime: traceText });
-    const pending = { interrupts: [{ id: 'pending-id', value: interactionRequest }] };
-    modelRoundTrip(worker);
-    const handle = worker.handle;
-    let start: Extract<BridgeMessage, { kind: 'request' }> | undefined;
-    worker.handle = (message) => {
-      if (message.kind === 'request' && message.op === 'run') start = message;
-      if (message.kind === 'response' && message.op === 'model' && message.ok && start) {
-        if ((start.payload as { resume?: unknown }).resume === undefined) {
-          worker.pendingData = pending;
-          worker.emit(success(start, { interrupted: true }, 'result'));
-          return;
-        }
-        worker.pendingData = { interrupts: [] };
-      }
-      handle?.(message);
-    };
+    pausingModelRoundTrip(worker);
     try {
-      if (source === 'restored') worker.pendingData = pending;
+      if (source === 'restored') worker.pendingData = tracePending();
       const started =
         source === 'restored'
           ? await instance.restore()
           : await instance.start({ question: 'capital' });
       if (started === undefined) throw new Error('The fixture did not restore.');
-      const { runId } = started;
-      let interaction: Extract<RunEvent, { type: 'interaction' }>['interaction'] | undefined;
-      for await (const event of instance.events(runId))
-        if (event.type === 'interaction') {
-          interaction = event.interaction;
-          break;
-        }
-      if (interaction === undefined) throw new Error('The fixture did not pause.');
-      expect(
-        await instance.dispatch({
-          ...interaction,
-          instanceId: instance.instanceId,
-          runId,
-          action: 'submit',
-          payload: source === 'submitted' ? 'private submission' : true,
-        }),
-      ).toMatchObject({ status: 'accepted' });
-      expect((await collect(instance.events(runId))).at(-1)).toMatchObject({ type: 'output' });
+      await submitPause(
+        instance,
+        started.runId,
+        source === 'submitted' ? 'private submission' : true,
+      );
       const expected = source === 'submitted' ? 2 : 1;
       expect(chats()).toHaveLength(expected);
       expect(roots()).toHaveLength(expected);

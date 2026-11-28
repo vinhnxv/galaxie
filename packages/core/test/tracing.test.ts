@@ -641,14 +641,14 @@ function boundedTrace(payloadBytes: number) {
 }
 
 test.each([
-  [200, 200],
-  [20 * 1024, 16 * 1024],
+  [200, 200, ''],
+  [200, 200, '😀\n"\\é'],
+  [20 * 1024, 16 * 1024, '😀\n"\\é'],
 ])(
-  'bounds model step text to %i configured bytes and %i effective bytes',
-  (payloadBytes, limit) => {
+  'bounds model step text to %i configured bytes and %i effective bytes with prefix %j',
+  (payloadBytes, limit, prefix) => {
     const { run, spans } = boundedTrace(payloadBytes);
     const message = (content: string) => [{ role: 'user', parts: [{ type: 'text', content }] }];
-    const prefix = '😀\n"\\é';
     const remaining = limit - new TextEncoder().encode(JSON.stringify(message(prefix))).byteLength;
     const exact = message(prefix + 'x'.repeat(remaining));
     const over = message(prefix + 'x'.repeat(remaining + 1));
@@ -658,13 +658,14 @@ test.each([
         .end({ status: 'ok', output: input });
     }
     const legacy = message('x'.repeat(17 * 1024));
-    run.recorder.start({ kind: 'model', input: legacy }).end({ status: 'ok' });
+    run.recorder.start({ kind: 'model', input: legacy }).end({ status: 'ok', output: legacy });
     run.finish('succeeded');
     expect(spans()[0]?.attributes['gen_ai.input.messages']).toBe(JSON.stringify(exact));
     expect(spans()[0]?.attributes['gen_ai.output.messages']).toBe(JSON.stringify(exact));
     expect(spans()[1]?.attributes).not.toHaveProperty(['gen_ai.input.messages']);
     expect(spans()[1]?.attributes).not.toHaveProperty(['gen_ai.output.messages']);
     expect(spans()[2]?.attributes['gen_ai.input.messages']).toBe(JSON.stringify(legacy));
+    expect(spans()[2]?.attributes['gen_ai.output.messages']).toBe(JSON.stringify(legacy));
   },
 );
 
