@@ -99,3 +99,20 @@ zero or one committed answer keeps the bare ID, while two or more fail fixed
 the resume list unchanged. If that retry reaches another question, it fails
 `unsupported`: the same retained error marker and resume count describe both
 the stale answered pause and the new question, so identity is ambiguous.
+
+### Replay binding spike (2026-11-28)
+
+The [scripted Node spike](../../spikes/replay-request-digest/README.md) records
+**alternative** for Q2. The shipped single-pause and repeated-request implementations
+both delivered an earlier answer to a changed question. The envelope prototype
+changed raw `interrupt()` answers and sent binding text to the restored-data hook.
+The sidecar prototype lost bindings across restore, including on a null-input
+retry. Both also exposed an existing recovery ambiguity after refusing a replay
+at a later answer. The fresh instance could show the later question under the
+first ID, and answering it failed `duplicate`.
+
+The author-side echo check catches a changed question before the participating
+node acts on it. A node can skip the check by skipping the question or by resuming
+at a raw call, and default tool error handling or a catch can continue after a
+refusal. No request binding ships. [ADR-0034](0034-surfaces-in-multi-pause-sets-and-later-ordinals.md)
+is Proposed and records the verification needed to revisit Q3.

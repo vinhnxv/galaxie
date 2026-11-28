@@ -330,9 +330,8 @@ two-branch experiment in [ADR-0030](../../docs/adr/0030-several-engine-pauses-pu
 counted five total prefix executions; parallel interrupts remain refused in this
 adapter, and those counts are not latency measurements. Keep effects after the
 interrupts or in a completed node. Keep question construction deterministic across
-re-execution and reload: no request-digest check binds a replayed answer to its
-question yet. Cancelling mid-sequence can leave earlier answers applied; it does
-not roll them back.
+re-execution and reload. Cancelling mid-sequence can leave earlier answers applied.
+See [replay binding and the author-side check](#replay-binding-and-the-author-side-check).
 
 Every committed resume value in the latest checkpoint's pending writes is passed
 to `registerRestoredData` before pending publication or replay. Reads with saved
@@ -355,6 +354,14 @@ A surface record at ordinal zero retains its existing path. Loop revisits of a
 repeating node, real models and the Python driver remain unmeasured. See the
 [native Node, galaxie Node and Chromium evidence](../../tests/conformance/README.md#several-requests-in-one-node),
 including all three durability modes and reopened IndexedDB at both pauses.
+
+### Replay binding and the author-side check
+
+The [request binding spike](../../spikes/replay-request-digest/README.md) records **alternative** for both single and repeated requests. The adapter does not bind an answer to the request that was displayed. For an author-side check, publish a stable `props.questionId` that changes with the question's meaning, echo the ID from the rendered request in the answer payload, and validate the action, payload and matching ID before using the answer. A surface action can carry an identity for the whole materialized surface record. Keep the error uncaught, and set `handleToolErrors: false` when the asking tool runs under a JS `ToolNode`.
+
+If a helper call becomes a raw `interrupt()` during replay, the raw call receives the submission, including any echoed ID, without checking it. If a raw call becomes a guarded helper, the author check refuses a missing or mismatched ID before application use. Both shifts were measured at ordinals zero and one. If the node skips a question, the submitted reject can be silently discarded. Ask decisions that must hold in an earlier dedicated node and store them in graph state. A catch around the author check or default `ToolNode` handling can let the run continue. A scripted broker-bound read still ran after a node caught the refusal in the spike. Only a capability bound with `approval: 'confirm'` gates a write independently of graph replay.
+
+In the spike's repeated-question refusal, a fresh restore could publish the later question under an already answered earlier ID. Core rejected that restored question as a duplicate. The author check detects a changed request where it runs. It does not repair that recovery path. The spike's [probe table and author recipe](../../spikes/replay-request-digest/README.md#author-guidance) describe the limits and the measured payloads.
 
 ## ID-less interrupts
 

@@ -64,6 +64,14 @@ The role and provider must already be declared and bound by the host.
 
 ## Limits
 
+| LangGraph gap | Outcome | Evidence or alternative |
+| --- | --- | --- |
+| Parallel interrupts | **Refused** | [Spike N5](../../spikes/parallel-interrupts/README.md#native-probes) could not distinguish a completed no-write sibling from a stale interrupt. Ask before fan-out or serialize pausing branches. |
+| Static breakpoints | **Alternative** | [Gate conformance](../../tests/conformance/README.md#static-breakpoint-refusal-and-gate-replacement) covers prepare-time and runtime refusals and the explicit continue/reject gate with reload. |
+| ID-less interrupts | **Supported** for one strict root-task question | [ID-less conformance](../../tests/conformance/README.md#id-less-interrupts) exercises task-derived IDs, bare resume and reload. Use complete config instead of throwing `NodeInterrupt` or raw `GraphInterrupt`. |
+| Several requests in one node | **Supported** for top-level ID-bearing four-field requests | [Repeated-request conformance](../../tests/conformance/README.md#several-requests-in-one-node) covers ordinal IDs, all durability modes and reopen at both pauses. [Replay binding](README.md#replay-binding-and-the-author-side-check) has an author-side alternative. |
+| LangGraph Python model-chosen tool calls | **Alternative** through checked text | Native tool-call parts and `bind_tools` remain refused. [Python tool-call measurements](../../tests/conformance/README.md#langgraph-python-tool-call-measurements) cover an author-validated text request, a direct broker call and browser reloads. |
+
 Several strict four-field requests in one top-level node are supported, with the
 first raw interrupt ID preserved and later IDs derived from committed resume values.
 Parallel interrupts, repeated child-graph pauses, later-ordinal surface records and

@@ -1,5 +1,7 @@
 # Project status
 
+On 2026-11-28, the scripted LangGraph.js replay binding spike records **alternative**. An envelope changed raw interrupt answers and exposed binding text to restored-data registration. A per-task sidecar lost earlier bindings on reopen and on null-input retry. Refusal while answering a later ordinal could restore that question under the first ID, where dispatch was duplicate. The measured author-side question ID echo catches a changed request at participating call sites. A skipped question, a raw call or swallowed error can still let execution continue. No adapter binding ships. [Proposed ADR-0034](adr/0034-surfaces-in-multi-pause-sets-and-later-ordinals.md) covers later-ordinal and multi-pause surfaces, and the [LangGraph gap outcomes](unsupported.md#execution-and-langgraph) record the shipped limits. Replay binding was measured on Node with a reopened memory saver. Python, browsers and real models were outside that spike.
+
 On 2026-11-18, the Pyodide adapter stops aborting its source-download signal
 after successful reads. A chunked response in the generated LangGraph Python
 gateway app reproduced `net::ERR_ABORTED` on `graph.py` in 11 of 40 instrumented
