@@ -47,6 +47,12 @@ still differ from the reservation. Coverage uses mocks and injected provider
 fakes only; no real provider limit behavior is measured. See
 [provider limits](../models/README.md#output-token-limits).
 
+The host records one `chat` span per dispatched model call through the path
+shared by LangGraph Python, ADK Python, DSPy and Pydantic AI. The segment root
+parents the span, and LangGraph Python has in-memory span tests. A start that
+can reuse session history withholds model text even if the new run's labels
+permit export. See [development tracing](../../docs/guides/tracing.md#default-filter-and-development-text).
+
 `galaxie.bridge/v2` accepts JSON strings up to 1,048,576 UTF-8 bytes. It carries boot,
 run, pending, checkpoint, model, capability, abort and result operations. Both directions validate the
 closed envelopes and payloads without code generation. Model replies reach Python

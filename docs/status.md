@@ -366,10 +366,11 @@ records measured self-hosted Langfuse 4.80.0 and
 through a fan-out collector: Node and Chromium export, host feedback scores,
 sessions, deterministic evaluation and JavaScript executor span coverage. The
 [spike results and version tables](../spikes/llmops-trace-sinks/README.md#measured-result-and-limits)
-are demonstrations on one maintainer machine, outside root CI; this documentation
-cycle ran no new measurement. Root input/output remains absent (`galaxie-d53.7`);
-Pyodide Python and ADK Go lack node/model spans in the in-memory coverage lane
-(`galaxie-d53.8`, `galaxie-d53.9`). Cloud and other Langfuse majors, other MLflow
+are demonstrations on one maintainer machine, outside root CI. They predate
+core's gated root text and the host-side `chat` spans for Pyodide and ADK Go.
+In-memory tests cover LangGraph Python and ADK Go model dispatches, usage and
+settlement. Python node and Go agent-step spans remain follow-ups, and backend
+readback of brokered model spans is unmeasured. Cloud and other Langfuse majors, other MLflow
 versions, delivery guarantees, capacity, UI views, real models/devices, other
 executors and Firefox/WebKit trace ingestion remain unmeasured. The guide records
 [browser teardown and authorization limits](guides/tracing.md#register-a-browser-exporter-in-the-host)

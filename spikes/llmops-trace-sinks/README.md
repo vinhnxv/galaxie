@@ -280,6 +280,8 @@ existing built-export guard. No galaxie dependency or adapter changes.
 
 Two gaps are derived from the measured rows:
 `pyodide-langgraph-python-span-coverage` and `adk-go-span-coverage`.
+These measurements predate the Pyodide and ADK Go host-side model spans in
+ADR-0033. Backend readback was not rerun.
 Each proposes node and model instrumentation, including response usage, through
 the existing framework-neutral `RunTrace` contract at the adapter bridge. Vendor
 mapping stays in the host collector. They are tracked as `galaxie-d53.8` and

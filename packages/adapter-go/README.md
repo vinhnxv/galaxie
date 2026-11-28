@@ -17,6 +17,12 @@ broker. `streaming`, `interrupts`, `resume` and `checkpoints` are on; `subgraphs
 sessions need `services.checkpoints` (see "Durable sessions"); without it a paused session lives in
 the Worker only.
 
+The host records one `chat` span per dispatched model call, directly under the
+segment root, with validated reply usage when present. ADK agent-step spans
+remain a follow-up. Development text is opt-in, bounded and gated by the live
+run labels. ADK can render prior agent tool activity into a user message, which
+is eligible model text. See [development tracing](../../docs/guides/tracing.md#default-filter-and-development-text).
+
 ## Streaming
 
 Set `stream: true` on the agent (`{ wasm, entry, stream: true }`) to receive stream events for a run.

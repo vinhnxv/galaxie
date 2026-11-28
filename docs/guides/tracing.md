@@ -29,8 +29,10 @@ Each pause closes its segment with `waiting_input`; a resume opens a new root
 with the same run ID and an incremented `galaxie.run.segment` starting from zero.
 
 Core implements the root text capture in [ADR-0032](../adr/0032-development-text-on-agent-root-spans.md).
-[LangGraph Python and ADK Go span coverage](../adr/0033-brokered-node-and-model-spans.md)
-remains follow-up work.
+The Pyodide and ADK Go hosts start one `chat` child of the segment root for
+each dispatched brokered model invoke or stream. The Pyodide path serves
+LangGraph Python, ADK Python, DSPy and Pydantic AI. Python node spans and Go
+agent-step spans are follow-ups in [ADR-0033](../adr/0033-brokered-node-and-model-spans.md).
 
 The source records the GenAI convention pin as
 `open-telemetry/semantic-conventions-genai@51a0f580f8a6ad804ca4de5e033683c6fbbe5906`,
@@ -50,11 +52,18 @@ attribute or a schema URL supplied to `getTracer`. The conventions are Developme
 | Root and model development text (opt-in, subject to live labels and destination) | `gen_ai.input.messages`, `gen_ai.output.messages` |
 | Capability development text (opt-in, subject to live labels and destination) | `gen_ai.tool.call.arguments` |
 
-Attributes are conditional: missing usage, route information or model names do
-not become invented values. `error.type` is a constrained type name, never the
+Missing usage, route information and model names are omitted. Core represents
+an unidentified observed provider as `_OTHER`. `error.type` is a constrained type name, never the
 error message. Failed spans have `ERROR` status; cancellation leaves `UNSET`.
 galaxie adds no span events, links, recorded exceptions or status descriptions.
 Timing comes from span start/end timestamps. There is no model-role attribute.
+
+Brokered model spans get the route from the host lease and model metadata
+from the resolved provider and its reply. Successful spans carry validated
+usage from that call's final response, including for streams. Failure records
+the fixed `GalaxieError` type and the output-safety outcome when available.
+Cancellation and disposal close open spans with `galaxie.step.status` set to
+`cancelled`.
 
 Render outcomes contain no props, model text, user content or thrown error details.
 Each recorded outcome is one short `galaxie.render` span, started as a child of the
@@ -241,6 +250,21 @@ Root text is whatever the agent reports at the segment boundary, and
 browser-side spans can be forged by page code, so treat it as a development
 aid and never as an audit record.
 
+Pyodide and ADK Go model spans project nonempty text from validated `system`,
+`user` and `assistant` messages and the final checked reply. The projection
+drops tool-role messages and structured tool calls. Framework-rendered message
+text can repeat tool arguments, results or errors, including an ADK transfer's
+tool context. Core checks the live run labels at each write, with no extra
+trace-only `private-user` label of the kind used for root text. It bounds each
+encoded model text attribute to the smaller of 16 KiB and `payloadBytes` in
+UTF-8 after JSON escaping and omits an oversized attribute whole.
+
+A Pyodide start with possibly carried history offers no model text. This
+applies when the prepared executor has already run or restored the session
+or when the host checkpoint store returns stored history before dispatch.
+Model metadata and usage remain available. The text behavior of LangGraph.js
+and ADK JavaScript remains as before.
+
 These opted-in messages and arguments are verbatim: agent code can put tool
 results, URLs or error text inside them. They are not redacted. galaxie adds no
 separate capability-result, URL, header, credential or error-message attribute.
@@ -368,9 +392,9 @@ fixture, not an authentication design. Evidence:
 galaxie works with most OpenTelemetry-based LLMOps and MLflow workflows through
 the host's OpenTelemetry integration. The measured subset is trace export from Node and
 Chromium, host-side Langfuse scores, session grouping, deterministic MLflow
-evaluation, and LangGraph JavaScript and ADK JavaScript span coverage. Root
-input/output does not work yet (`galaxie-d53.7`); Pyodide Python and ADK Go lack
-node and model spans (`galaxie-d53.8`, `galaxie-d53.9`). Evidence:
+evaluation, and LangGraph JavaScript and ADK JavaScript span coverage. These
+measurements predate core's root text capture and brokered model spans for
+Pyodide and ADK Go. Evidence:
 [coverage-matrix.json](../../spikes/llmops-trace-sinks/results/coverage-matrix.json)
 `/rows` and `/gaps`, [feedback-scores.json](../../spikes/llmops-trace-sinks/results/feedback-scores.json)
 `/segments`, [sessions.json](../../spikes/llmops-trace-sinks/results/sessions.json)
@@ -608,15 +632,17 @@ before enabling it. Never use these tools to track users, and do not put user id
   not measured here. See the evidence and qualifications in the
   [Langfuse](#forward-from-the-collector-to-langfuse) and
   [MLflow](#forward-from-the-collector-to-mlflow) sections.
-- Root input/output remains absent in both backends, even with opted-in model
-  text (`galaxie-d53.7`). Evidence:
+- The measured runs recorded no root input or output in either backend, even
+  with opted-in model text (`galaxie-d53.7`). Evidence:
   [node-linear.json](../../spikes/llmops-trace-sinks/results/node-linear.json) `/variants`,
   [mlflow-evaluation.json](../../spikes/llmops-trace-sinks/results/mlflow-evaluation.json)
   `/variants`, [gaps.json](../../spikes/llmops-trace-sinks/results/gaps.json), `mlflow-root-io`.
-- LangGraph Python in Pyodide and ADK Go emitted root and capability spans but
-  no node or model spans; these were in-memory measurements, not backend runs
-  (`galaxie-d53.8`, `galaxie-d53.9`). ADK Python, DSPy and Pydantic AI drivers
-  are unmeasured here. Evidence:
+- The historical Pyodide and ADK Go in-memory measurements contained root and
+  capability spans only. Current in-memory tests cover brokered model spans
+  with the LangGraph Python driver and ADK Go. ADK Python, DSPy and Pydantic AI
+  share the instrumented path and have no dedicated span tests. Python node and
+  Go agent-step spans remain follow-ups. Backend classification and usage
+  readback of the brokered spans are unmeasured. Historical evidence:
   [coverage-matrix.json](../../spikes/llmops-trace-sinks/results/coverage-matrix.json)
   `/rows/pyodide-langgraph-python`, `/rows/adk-go`, `/gaps`, `/notMeasured`.
 - ADK's own instrumentation is outside galaxie's allowlist. The measured run set

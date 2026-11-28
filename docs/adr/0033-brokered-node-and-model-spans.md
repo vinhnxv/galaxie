@@ -76,10 +76,10 @@ data label or exporter dependency.
 - **Text.** Node spans contain metadata only. For model text, when
   `RunTrace.recordsText` is true, offer a projection of validated model-request
   message text and the final reply after validation and output checks. Include
-  only system, user and assistant text content: drop tool-role messages and
-  assistant tool-call parts from both input and output, and pass neither worker
-  or provider envelopes nor credentials, tool arguments, tool results or errors
-  to the trace recorder. Each encoded model text attribute follows the
+  only system, user and assistant text content. Drop tool-role messages and
+  structured tool-call parts. The recorder receives no worker or provider
+  envelope, credential or error object. Framework-rendered message text can
+  repeat tool arguments, results or errors. Each encoded model text attribute follows the
   [ADR-0032](0032-development-text-on-agent-root-spans.md) size bound and is
   omitted whole when it is exceeded. Core alone admits
   `gen_ai.input.messages` and `gen_ai.output.messages` via the existing
@@ -90,7 +90,10 @@ data label or exporter dependency.
   for a local destination. A host collector that forwards to a hosted service
   uses `third-party` even if the model runs locally. The host declares the
   least-trusted final destination for collector fan-out. These checks preserve
-  ADR-0012 A4.
+  ADR-0012 A4. Model text uses the live run labels without the additional
+  trace-only root classifications in ADR-0032. A Pyodide start that may carry
+  earlier session history offers no text, including after a stored checkpoint
+  is read before dispatch.
 
 The capability broker still emits capability spans. Backend classification and
 any mapping to vendor fields stay with the host collector.
@@ -137,6 +140,15 @@ scenario records two model spans and one capability span with the golden
 transcript intact, failures, cancellation and pauses settle once, default and
 live-label text omission and the model text projection and size bound hold with
 credential canaries, and Python outputs and public stream behavior are unchanged.
+
+Implemented for the host path shared by LangGraph Python, ADK Python, DSPy
+and Pydantic AI, and for the ADK Go host path. In-memory span tests exercise
+LangGraph Python through a scripted Worker and ADK Go through both a scripted
+Worker and the reference WASM. The Go `capability-tool` case preserves its
+golden and records two `chat` spans with exact per-call usage and one
+`execute_tool` span. An ADK Go transfer checks the treatment of framework-rendered
+tool activity. The spike measurements predate this change. Backend readback
+remains unmeasured.
 
 **Follow-up (b) — Trace brokered LangGraph Python nodes.** Define how the host
 detects lifecycle support (a boot-reply feature flag or a bridge version change)
