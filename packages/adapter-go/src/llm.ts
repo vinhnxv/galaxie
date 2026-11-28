@@ -1,8 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Nguyễn Xuân Vĩnh
 // SPDX-License-Identifier: Apache-2.0
 
-import { resolveProvider } from '@galaxie-ai/adapter-kit';
-import type { ModelCall, ModelPreparation, ModelUsage, RunRequest } from '@galaxie-ai/core';
+import {
+  type BrokeredModelTrace,
+  type ModelTraceReply,
+  resolveProvider,
+  startModelTrace,
+} from '@galaxie-ai/adapter-kit';
+import type { ModelCall, ModelPreparation, RunRequest } from '@galaxie-ai/core';
 import type { BaseChatModel } from '@langchain/core/language_models/chat_models';
 import {
   AIMessage,
@@ -48,6 +53,7 @@ export interface GoServices {
 
 export interface LeasedCall {
   readonly lease: ModelCall;
+  trace?: BrokeredModelTrace | undefined;
   settled: boolean;
 }
 
@@ -87,17 +93,13 @@ export function validServices(
   });
 }
 
-/** Settles a lease exactly once: usage on success, a failure mark otherwise. */
-export function finish(
-  run: ActiveRun,
-  call: LeasedCall,
-  usage?: ModelUsage,
-  succeeded = false,
-): void {
+/** Ends the span before the lease can synchronously fail the run on budget exhaustion. */
+export function finish(run: ActiveRun, call: LeasedCall, result?: ModelTraceReply): void {
   if (call.settled) return;
   call.settled = true;
   run.leases.delete(call);
-  if (succeeded) call.lease.end(usage);
+  call.trace?.end(result);
+  if (result !== undefined) call.lease.end(result.usage);
   else call.lease.fail();
 }
 
@@ -238,6 +240,7 @@ export async function serveModel(
       ...(input.options.jsonSchema === undefined ? {} : { jsonSchema: input.options.jsonSchema }),
       [Symbol.for('galaxie.model.destination')]: lease.destination,
     };
+    call.trace = startModelTrace(run.request.trace, lease, provider, callOptions, input.messages);
     // The parser pairs an author with `stream: true`, so the author alone selects the streamed path.
     const reply =
       input.author !== undefined
@@ -277,14 +280,13 @@ export async function serveModel(
     if (run.streaming)
       for (const item of calls) await emitMarker(run, 'tool_call', item.function.name);
     if (aborted(run)) throw adapterFailure('cancelled');
-    finish(
-      run,
-      call,
-      usage === undefined
-        ? undefined
-        : { inputTokens: usage.input_tokens, outputTokens: usage.output_tokens },
-      true,
-    );
+    finish(run, call, {
+      reply,
+      usage:
+        usage === undefined
+          ? undefined
+          : { inputTokens: usage.input_tokens, outputTokens: usage.output_tokens },
+    });
     return encoded;
   } finally {
     finish(run, call);

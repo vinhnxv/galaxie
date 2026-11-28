@@ -3,8 +3,13 @@
 
 import { readFile } from 'node:fs/promises';
 import { afterAll, beforeAll, expect, test } from 'vitest';
-import { comparable, runCase } from '../../examples/rag-browser/test/support/adk-go-ref/run.js';
+import {
+  comparable,
+  type RunCaseOptions,
+  runCase,
+} from '../../examples/rag-browser/test/support/adk-go-ref/run.js';
 import { createGoAdapter } from '../../packages/adapter-go/src/index.js';
+import { assertSpanTree, createSpanRecorder } from '../../packages/core/test/span-tree.js';
 import {
   buildReference,
   disposeReference,
@@ -50,10 +55,10 @@ test('the matrix lists every case and the adapter features', async () => {
   expect(matrix.features).toEqual(adapter.features);
 });
 
-function runOnNode(name: string, script: Script): Promise<Observed> {
+function runOnNode(name: string, script: Script, options?: RunCaseOptions): Promise<Observed> {
   if (!host) throw new Error('The host did not start.');
   const nodeHost = host;
-  return runCase(name, script, nodeHost.wasm, () => nodeHost.createWorker());
+  return runCase(name, script, nodeHost.wasm, () => nodeHost.createWorker(), undefined, options);
 }
 
 test.skipIf(!goAvailable).each(caseNames)(
@@ -65,6 +70,129 @@ test.skipIf(!goAvailable).each(caseNames)(
     expect(comparable(observed)).toEqual(golden);
     // Page-side stream events are not on the wire, so the script lists the ones a case expects.
     expect(observed.streams).toEqual(script.streams ?? []);
+  },
+  120000,
+);
+
+function tracing() {
+  const { exporter, provider: tracerProvider } = createSpanRecorder();
+  return { tracerProvider, spans: () => exporter.getFinishedSpans() };
+}
+
+test.skipIf(!goAvailable)(
+  'the Go capability-tool transcript keeps its golden and records two chats and one tool',
+  async () => {
+    const name = 'capability-tool';
+    const { tracerProvider, spans } = tracing();
+    const usage = [
+      { input_tokens: 9, output_tokens: 2, total_tokens: 11 },
+      { input_tokens: 24, output_tokens: 5, total_tokens: 29 },
+    ];
+    try {
+      const observed = await runOnNode(name, scripts[name] as Script, { tracerProvider, usage });
+      expect(comparable(observed)).toEqual(await readGolden(name));
+      const tree = assertSpanTree(spans());
+      expect(tree.children.map((child) => child.name.split(' ')[0])).toEqual([
+        'chat',
+        'chat',
+        'execute_tool',
+      ]);
+      expect(tree.children.every((child) => child.children.length === 0)).toBe(true);
+      const chats = spans().filter((span) => span.attributes['gen_ai.operation.name'] === 'chat');
+      expect(
+        chats.map((span) => ({
+          input: span.attributes['gen_ai.usage.input_tokens'],
+          output: span.attributes['gen_ai.usage.output_tokens'],
+          status: span.attributes['galaxie.step.status'],
+        })),
+      ).toEqual([
+        { input: 9, output: 2, status: 'ok' },
+        { input: 24, output: 5, status: 'ok' },
+      ]);
+    } finally {
+      await tracerProvider.shutdown();
+    }
+  },
+  120000,
+);
+
+test.skipIf(!goAvailable).each(['public', 'private-user'] as const)(
+  'Go transfer model spans respect %s live labels for ADK-rendered tool activity',
+  async (inputLabel) => {
+    const name = 'transfer';
+    const { tracerProvider, spans } = tracing();
+    try {
+      const observed = await runOnNode(name, scripts[name] as Script, {
+        tracerProvider,
+        inputLabel,
+        developmentTraceText: { destination: 'user-device' },
+      });
+      expect(comparable(observed)).toEqual(await readGolden(name));
+      const chats = spans().filter((span) => span.attributes['gen_ai.operation.name'] === 'chat');
+      expect(chats).toHaveLength(2);
+      const text = chats[1]?.attributes['gen_ai.input.messages'];
+      if (inputLabel === 'public') {
+        expect(JSON.parse(text as string)).toEqual(
+          expect.arrayContaining([
+            {
+              role: 'user',
+              parts: [
+                {
+                  type: 'text',
+                  content:
+                    'For context:[root] called tool `transfer_to_agent` with parameters: {"agent_name":"helper"}',
+                },
+              ],
+            },
+            {
+              role: 'user',
+              parts: [
+                {
+                  type: 'text',
+                  content: 'For context:[root] `transfer_to_agent` tool returned result: {}',
+                },
+              ],
+            },
+          ]),
+        );
+      } else
+        for (const span of chats) {
+          expect(span.attributes).not.toHaveProperty(['gen_ai.input.messages']);
+          expect(span.attributes).not.toHaveProperty(['gen_ai.output.messages']);
+        }
+    } finally {
+      await tracerProvider.shutdown();
+    }
+  },
+  120000,
+);
+
+test.skipIf(!goAvailable)(
+  'Go confirmation settles every span and parents each chat to its segment',
+  async () => {
+    const name = 'confirm-approve';
+    const { tracerProvider, spans } = tracing();
+    try {
+      const observed = await runOnNode(name, scripts[name] as Script, { tracerProvider });
+      expect(comparable(observed)).toEqual(await readGolden(name));
+      const roots = spans().filter(
+        (span) => span.attributes['gen_ai.operation.name'] === 'invoke_agent',
+      );
+      const chats = spans().filter((span) => span.attributes['gen_ai.operation.name'] === 'chat');
+      expect(roots.map((span) => span.attributes['galaxie.run.status'])).toEqual([
+        'waiting_input',
+        'succeeded',
+      ]);
+      expect(chats).toHaveLength(2);
+      expect(chats.map((span) => span.parentSpanContext?.spanId)).toEqual(
+        roots.map((span) => span.spanContext().spanId),
+      );
+      expect(
+        chats.every((span) => span.ended && span.attributes['galaxie.step.status'] === 'ok'),
+      ).toBe(true);
+    } finally {
+      await tracerProvider.shutdown();
+    }
   },
   120000,
 );
