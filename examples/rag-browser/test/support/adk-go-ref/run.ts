@@ -204,7 +204,7 @@ export interface Durability {
 }
 
 export interface RunCaseOptions
-  extends Pick<RuntimeOptions, 'tracerProvider' | 'developmentTraceText'> {
+  extends Pick<RuntimeOptions, 'tracerProvider' | 'developmentTraceText' | 'dataPolicy'> {
   readonly usage?: readonly UsageMetadata[];
   readonly inputLabel?: DataLabel;
   readonly reloadOnPause?: boolean;
@@ -226,7 +226,7 @@ export async function runCase(
 ): Promise<Observed> {
   const frames: Array<{ op: string; payload: unknown }> = [];
   let coldStartMs: number | undefined;
-  const { usage, inputLabel, reloadOnPause = true, ...tracing } = options;
+  const { usage, inputLabel, reloadOnPause = true, ...runtimeOptions } = options;
   const model = new ScriptedChatModel(script.replies, usage);
   const caseDefinition =
     inputLabel === undefined
@@ -266,7 +266,7 @@ export async function runCase(
         }),
       ],
       outputSafety: () => 'allow',
-      ...tracing,
+      ...runtimeOptions,
     });
     const instance = await runtime.create(caseDefinition, {
       principalScope: 'fixture',

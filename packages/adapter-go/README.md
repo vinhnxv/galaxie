@@ -20,8 +20,12 @@ the Worker only.
 The host records one `chat` span per dispatched model call, directly under the
 segment root, with validated reply usage when present. ADK agent-step spans
 remain a follow-up. Development text is opt-in, bounded and gated by the live
-run labels. ADK can render prior agent tool activity into a user message, which
-is eligible model text. See [development tracing](../../docs/guides/tracing.md#default-filter-and-development-text).
+run labels. The prepared executor offers model text across segments of the
+latest run it saw start on that session. A pause restored on a new executor,
+or a run resumed after a newer start on the same session, offers no text. A
+new prompt starts a fresh conversation even when the host has a stored record.
+ADK can render prior agent tool activity into a user message, which is eligible
+model text. See [development tracing](../../docs/guides/tracing.md#default-filter-and-development-text).
 
 ## Streaming
 

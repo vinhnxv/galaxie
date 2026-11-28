@@ -56,6 +56,11 @@ A resume stays eligible when the same executor replaces the Worker and reads
 the pause from the checkpoint store, provided no newer run has started on that
 session. A checkpoint read that finds stored history during the start segment
 stops further text capture for the run.
+Eligibility is keyed by run and session. The executor cannot detect content
+that agent code carries across sessions in a Python module global or
+cross-thread store. If that content becomes model input in a later fresh run,
+it would be recorded under the later run's labels when the destination and
+byte limit admit it. This was not reproduced.
 See [development tracing](../../docs/guides/tracing.md#default-filter-and-development-text).
 
 `galaxie.bridge/v2` accepts JSON strings up to 1,048,576 UTF-8 bytes. It carries boot,

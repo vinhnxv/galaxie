@@ -34,13 +34,20 @@ test('projects validated text in order and records the route and selected provid
     content: 'assistant',
     toolCalls: [{ args: 'INPUT_ARGS' }],
   };
-  const span = startModelTrace(trace, lease, provider, options, [
-    { role: 'system', content: 'instructions' },
-    { role: 'user', content: 'framework rendered tool result' },
-    { role: 'tool', content: 'TOOL_ROLE' },
-    assistant,
-    { role: 'assistant', content: '' },
-  ]);
+  const span = startModelTrace(
+    trace,
+    lease,
+    provider,
+    options,
+    [
+      { role: 'system', content: 'instructions' },
+      { role: 'user', content: 'framework rendered tool result' },
+      { role: 'tool', content: 'TOOL_ROLE' },
+      assistant,
+      { role: 'assistant', content: '' },
+    ],
+    true,
+  );
   const reply = new AIMessage({
     content: 'reply',
     tool_calls: [{ id: 'call', name: 'search', args: { secret: 'OUTPUT_ARGS' } }],
@@ -82,9 +89,14 @@ test.each([
   (getLsParams) => {
     const { trace, start, end } = recorder(true);
     const provider = { getLsParams } as unknown as BaseChatModel;
-    startModelTrace(trace, { ...lease, outputSafetyOutcome: 'blocked' }, provider, {}, [
-      { role: 'tool', content: 'TOOL_ROLE' },
-    ])?.end();
+    startModelTrace(
+      trace,
+      { ...lease, outputSafetyOutcome: 'blocked' },
+      provider,
+      {},
+      [{ role: 'tool', content: 'TOOL_ROLE' }],
+      true,
+    )?.end();
     expect(start).toHaveBeenCalledExactlyOnceWith({ kind: 'model', boundedText: true, route });
     expect(end).toHaveBeenCalledExactlyOnceWith({
       status: 'error',
@@ -95,28 +107,34 @@ test.each([
   },
 );
 
-test('does not read message text when recording is disabled', () => {
-  const provider = {} as BaseChatModel;
-  const content = vi.fn(() => 'private');
-  const message = {
-    role: 'user',
-    get content() {
-      return content();
-    },
-  };
-  const { trace, start, end } = recorder(false);
-  startModelTrace(trace, lease, provider, {}, [message])?.end({
-    reply: new AIMessage('reply'),
-    usage: undefined,
-  });
-  expect(start).toHaveBeenCalledExactlyOnceWith({ kind: 'model', boundedText: true, route });
-  expect(end).toHaveBeenCalledExactlyOnceWith({
-    status: 'ok',
-    route,
-    outputSafetyOutcome: 'allowed',
-  });
-  expect(content).not.toHaveBeenCalled();
-});
+test.each([
+  [false, true],
+  [true, false],
+] as const)(
+  'does not read message text with opt-in = %s and run eligibility = %s',
+  (recordsText, allowText) => {
+    const provider = {} as BaseChatModel;
+    const content = vi.fn(() => 'private');
+    const message = {
+      role: 'user',
+      get content() {
+        return content();
+      },
+    };
+    const { trace, start, end } = recorder(recordsText);
+    startModelTrace(trace, lease, provider, {}, [message], allowText)?.end({
+      reply: new AIMessage('reply'),
+      usage: undefined,
+    });
+    expect(start).toHaveBeenCalledExactlyOnceWith({ kind: 'model', boundedText: true, route });
+    expect(end).toHaveBeenCalledExactlyOnceWith({
+      status: 'ok',
+      route,
+      outputSafetyOutcome: 'allowed',
+    });
+    expect(content).not.toHaveBeenCalled();
+  },
+);
 
 test.each([
   ['fallback', { model_name: false, model: 'named-response' }, 'named-response'],
@@ -132,7 +150,7 @@ test.each([
   ],
 ] as const)('settles a successful span with %s response metadata', (_kind, metadata, name) => {
   const { trace, end } = recorder(false);
-  const span = startModelTrace(trace, lease, {} as BaseChatModel, {}, []);
+  const span = startModelTrace(trace, lease, {} as BaseChatModel, {}, [], true);
   span?.end({ reply: { content: 'reply', response_metadata: metadata }, usage: undefined });
   expect(end).toHaveBeenCalledExactlyOnceWith({
     status: 'ok',

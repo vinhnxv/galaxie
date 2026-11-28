@@ -91,9 +91,12 @@ data label or exporter dependency.
   uses `third-party` even if the model runs locally. The host declares the
   least-trusted final destination for collector fan-out. These checks preserve
   ADR-0012 A4. Model text uses the live run labels without the additional
-  trace-only root classifications in ADR-0032. Pyodide offers text across a
-  run's segments only if this prepared executor saw it start on a fresh session
-  and it is still the latest run started on that session. A new start on a
+  trace-only root classifications in ADR-0032. Pyodide and ADK Go offer model
+  text across a run's segments only if this prepared executor saw it start and
+  it is still the latest run started on that session. A pause restored on a new
+  executor, such as after a reload, offers no text. A new ADK Go prompt starts
+  without replaying earlier conversation messages, even when given a stored
+  record. Pyodide additionally requires a fresh session. A new start on a
   used session offers no text, including after Worker loss. A paused fresh run
   stays eligible when the same prepared executor replaces the Worker and resumes
   from the checkpoint store. Stored history found by a checkpoint read during

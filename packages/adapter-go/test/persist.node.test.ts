@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Nguyễn Xuân Vĩnh
 // SPDX-License-Identifier: Apache-2.0
 
-import type { ExecutorAgent, ExecutorEvent } from '@galaxie-ai/core';
+import type { ExecutorAgent, ExecutorEvent, ModelCall, RunRequest } from '@galaxie-ai/core';
 import { expect, test, vi } from 'vitest';
 import { MemoryByteCheckpoints } from '../../../tests/conformance/support/memory-byte-checkpoints.js';
+import { MockChatModel } from '../../models/src/mock.js';
 import { loadConversation, saveConversation } from '../src/checkpoints.js';
 import { createGoAdapter, type GoAgent } from '../src/index.js';
 import { decodeStored, encodeStored, restoredContent, revisionId } from '../src/persist.js';
@@ -216,6 +217,78 @@ test('a run that fails after taking the pause leaves the stored pause answerable
     interactionId: digest('1'),
   });
   expect(await drain(setup, resume(digest('1')))).toEqual([{ type: 'output', output: 'answered' }]);
+});
+
+test('a newer start revokes model text when the older stored pause is still answerable', async () => {
+  const store = new MemoryByteCheckpoints();
+  const interactionId = digest('1');
+  const worker = new FakeGoWorker(async (api) => {
+    if (api.request.prompt === 'newer') return failResult('unavailable');
+    await api.call('model', {
+      role: 'answer',
+      messages: [{ role: 'user', content: 'go' }],
+      options: {},
+    });
+    return api.request.resume === undefined ? paused(interactionId) : finished();
+  });
+  const model = new MockChatModel({ go: { id: 'reply', text: 'checked reply' } });
+  const signal = new AbortController().signal;
+  const executor = await createGoAdapter({ createWorker: () => worker }).prepare(
+    agent,
+    { chatModels: { mock: model }, checkpoints: store },
+    { signal },
+  );
+  const lease: ModelCall = {
+    providerId: 'mock',
+    destination: 'in-browser',
+    maxTokens: 100,
+    outputSafetyOutcome: 'allowed',
+    checkOutput: async () => {},
+    end: vi.fn(),
+    fail: vi.fn(),
+  };
+  const end = vi.fn();
+  const startTrace = vi.fn(() => ({ end }));
+  const run = async (id: string, command: RunRequest['command']): Promise<ExecutorEvent[]> => {
+    const events: ExecutorEvent[] = [];
+    for await (const event of executor.run({
+      runId: id as RunRequest['runId'],
+      sessionId: 's' as RunRequest['sessionId'],
+      command,
+      signal,
+      trace: { recordsText: true, start: startTrace },
+      limits: { steps: 10 },
+      models: { begin: async () => lease },
+      capabilities: { call: vi.fn() },
+      registerRestoredData: vi.fn(),
+    }))
+      events.push(event);
+    return events;
+  };
+  try {
+    expect(await run('older', { type: 'start', input: { prompt: 'go' } })).toMatchObject([
+      { type: 'interaction' },
+    ]);
+    expect(startTrace).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ input: expect.any(Array) }),
+    );
+    expect(await run('newer', { type: 'start', input: { prompt: 'newer' } })).toMatchObject([
+      { type: 'error', error: { code: 'unavailable' } },
+    ]);
+    expect(await run('older', resume(interactionId) as RunRequest['command'])).toEqual([
+      { type: 'output', output: 'answered' },
+    ]);
+    expect(startTrace).toHaveBeenCalledTimes(2);
+    expect(startTrace).toHaveBeenLastCalledWith(
+      expect.not.objectContaining({ input: expect.anything() }),
+    );
+    expect(end).toHaveBeenLastCalledWith(
+      expect.not.objectContaining({ output: expect.anything() }),
+    );
+    expect(lease.end).toHaveBeenCalledTimes(2);
+  } finally {
+    await executor.dispose();
+  }
 });
 
 test('a cancelled resume leaves the stored pause answerable', async () => {

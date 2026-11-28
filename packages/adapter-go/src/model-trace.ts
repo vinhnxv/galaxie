@@ -59,6 +59,7 @@ export function startModelTrace(
   provider: BaseChatModel,
   options: BaseChatModel['ParsedCallOptions'],
   messages: readonly MessageText[],
+  allowText: boolean,
 ): BrokeredModelTrace | undefined {
   try {
     const route: SelectedModelRoute = {
@@ -66,7 +67,7 @@ export function startModelTrace(
       destination: lease.destination,
     };
     const { provider: observedProvider, model } = modelParams(provider, options);
-    const recordsText = trace.recordsText;
+    const recordsText = allowText && trace.recordsText;
     const input = recordsText ? project(messages) : undefined;
     const span = trace.start({
       kind: 'model',

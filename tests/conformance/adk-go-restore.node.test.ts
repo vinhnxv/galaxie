@@ -94,9 +94,15 @@ test.skipIf(!goAvailable).each(pausing)(
   120000,
 );
 
-test.skipIf(!goAvailable).each(['in memory', 'from checkpoints', 'after reload'] as const)(
-  'Go model text follows live labels when a paused conversation resumes %s',
-  async (continuation) => {
+test.skipIf(!goAvailable).each([
+  ['in memory', false, true],
+  ['from checkpoints', false, false],
+  ['after reload', false, false],
+  ['from checkpoints', true, true],
+  ['after reload', true, false],
+] as const)(
+  'Go model text on resume %s with private-user trace admission = %s',
+  async (continuation, admitPrivate, recordsText) => {
     const name = 'confirm-approve';
     const { exporter, provider: tracerProvider } = createSpanRecorder();
     const { durable, opened } = storage();
@@ -119,6 +125,13 @@ test.skipIf(!goAvailable).each(['in memory', 'from checkpoints', 'after reload']
         inputLabel: 'public',
         developmentTraceText: { destination: 'user-device' },
         reloadOnPause: continuation === 'after reload',
+        ...(admitPrivate
+          ? { dataPolicy: { 'private-user': { allow: ['in-browser', 'user-device'] } } }
+          : {}),
+        usage: [
+          { input_tokens: 4, output_tokens: 2, total_tokens: 6 },
+          { input_tokens: 8, output_tokens: 3, total_tokens: 11 },
+        ],
       });
       expect(comparable(observed)).toEqual(await readGolden(name));
       expect(opened()).toBe(continuation === 'after reload' ? 2 : stored ? 1 : 0);
@@ -129,8 +142,14 @@ test.skipIf(!goAvailable).each(['in memory', 'from checkpoints', 'after reload']
       expect(chats[0]?.attributes['gen_ai.input.messages']).toBe(expectedInput);
       expect(chats[0]?.attributes).not.toHaveProperty(['gen_ai.output.messages']);
       const continued = chats[1]?.attributes;
-      expect(continued?.['galaxie.step.status']).toBe('ok');
-      if (stored) {
+      expect(continued).toMatchObject({
+        'galaxie.step.status': 'ok',
+        'galaxie.destination.class': 'in-browser',
+        'galaxie.model.provider': 'mock',
+        'gen_ai.usage.input_tokens': 8,
+        'gen_ai.usage.output_tokens': 3,
+      });
+      if (!recordsText) {
         expect(continued).not.toHaveProperty(['gen_ai.input.messages']);
         expect(continued).not.toHaveProperty(['gen_ai.output.messages']);
       } else {

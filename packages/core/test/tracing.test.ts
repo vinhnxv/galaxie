@@ -611,7 +611,7 @@ test('trace text omits non-serializable input without throwing and defaults to n
   );
 });
 
-function boundedTrace(payloadBytes: number) {
+function boundedTrace(payloadBytes: number, rootInput?: string) {
   const exporter = new InMemorySpanExporter();
   const provider = new TracerProvider({ spanProcessors: [new SimpleSpanProcessor({ exporter })] });
   const labels = new Set<DataLabel>(['public']);
@@ -631,10 +631,10 @@ function boundedTrace(payloadBytes: number) {
     {
       developmentTraceText: {
         destination: 'third-party',
-        root: { unlabelledString: () => false, payloadBytes },
+        root: { unlabelledString: () => false, payloadBytes, input: rootInput },
       },
       policy: DEFAULT_DATA_POLICY,
-      labels: () => labels,
+      labels: (root) => (root ? [...labels, 'private-user'] : labels),
     },
   );
   return { run, labels, spans: () => exporter.getFinishedSpans() };
@@ -684,6 +684,22 @@ test('bounded model text uses live labels and ignores output after the segment c
   expect(spans()[1]?.attributes).toMatchObject({ 'galaxie.step.status': 'cancelled' });
   expect(spans()[1]?.attributes).not.toHaveProperty(['gen_ai.input.messages']);
   expect(spans()[1]?.attributes).not.toHaveProperty(['gen_ai.output.messages']);
+});
+
+test('bounded model text uses live labels without the trace-only root private-user label', () => {
+  const { run, spans } = boundedTrace(1024, 'root text');
+  const text = [{ role: 'assistant', parts: [{ type: 'text', content: 'model text' }] }];
+  run.recorder
+    .start({ kind: 'model', boundedText: true, input: text })
+    .end({ status: 'ok', output: text });
+  run.finish('succeeded');
+  const root = spans().find((span) => span.name.startsWith('invoke_agent'));
+  const chat = spans().find((span) => span.name === 'chat');
+  expect(root?.attributes).not.toHaveProperty(['gen_ai.input.messages']);
+  expect(chat?.attributes).toMatchObject({
+    'gen_ai.input.messages': JSON.stringify(text),
+    'gen_ai.output.messages': JSON.stringify(text),
+  });
 });
 
 test('segment budget failure preserves the status and usage of a settled model step', () => {

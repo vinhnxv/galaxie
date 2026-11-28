@@ -259,12 +259,17 @@ trace-only `private-user` label of the kind used for root text. It bounds each
 encoded model text attribute to the smaller of 16 KiB and `payloadBytes` in
 UTF-8 after JSON escaping and omits an oversized attribute whole.
 
-Pyodide offers model text across the segments of a run only when this prepared
-executor saw it start on a fresh session. A new start on an already used session
-offers no text, even if the earlier Worker was lost. A resume offers no text if
-the executor never saw that run start or if a newer run has started on the same
-session. A paused fresh run stays eligible when the same prepared executor
-replaces the Worker and resumes from the checkpoint store.
+Both adapters offer model text only for a run the prepared executor saw start.
+A resume offers no text if the executor never saw that run start, such as after
+a reload, or if a newer run has started on the same session. An ADK Go prompt
+starts a fresh conversation even when it receives a stored record. Its run
+stays eligible across a pause and resume on the same executor, including with
+checkpoint storage.
+
+Pyodide also requires a fresh session. A new start on an already used session
+offers no text, even if the earlier Worker was lost. A paused fresh run stays
+eligible when the same prepared executor replaces the Worker and resumes from
+the checkpoint store.
 
 A checkpoint `get` or `list` that finds stored history during the start segment
 stops further text capture, including output from any model call still in flight.
@@ -273,6 +278,12 @@ state during that segment. The readback was observed in native LangGraph Python.
 The Pyodide Worker was outside that measurement. Checkpoint reads for a pause or
 resume can be part of the same fresh run. Model metadata and usage remain
 available. LangGraph.js and ADK JavaScript keep their existing text behavior.
+
+Pyodide tracks eligibility by run and session. It cannot detect content that
+agent code carries across sessions in a Python module global or a cross-thread
+store. If the agent passes that content into a later fresh run's model request,
+the request text would be recorded under that run's labels when the trace
+destination and byte limit admit it. This case was not reproduced.
 
 These opted-in messages and arguments are verbatim: agent code can put tool
 results, URLs or error text inside them. They are not redacted. galaxie adds no

@@ -131,6 +131,46 @@ func TestANewConversationAfterARestoreNeverRepeatsAStoredEffectScope(t *testing.
 	}
 }
 
+func TestANewPromptWithAStoredRecordStartsWithoutEarlierMessages(t *testing.T) {
+	const firstPrompt = "EARLIER_PROMPT_MARKER"
+	const firstReply = "EARLIER_REPLY_MARKER"
+	const secondPrompt = "SECOND_PROMPT_MARKER"
+	for _, scenario := range []struct {
+		name       string
+		reuseStore bool
+	}{
+		{name: "fresh Store"},
+		{name: "same Store", reuseStore: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			definition := definitionOf(gateEntry)
+			store := galaxie.NewStore()
+			first := &scripted{replies: []string{reply(firstReply)}}
+			done := persisted(t, store, first, definition, galaxie.Input{Prompt: firstPrompt})
+			if !strings.Contains(string(done.Record), firstPrompt) || !strings.Contains(string(done.Record), firstReply) {
+				t.Fatal("the completed record must contain both earlier markers")
+			}
+			if !scenario.reuseStore {
+				store = galaxie.NewStore()
+			}
+			second := &scripted{replies: []string{reply("Done.")}}
+			persisted(t, store, second, definition, galaxie.Input{Prompt: secondPrompt, Restore: done.Record})
+			requests, err := json.Marshal(second.models)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(requests), secondPrompt) {
+				t.Fatalf("new prompt missing from model requests: %s", requests)
+			}
+			for _, marker := range []string{firstPrompt, firstReply} {
+				if strings.Contains(string(requests), marker) {
+					t.Errorf("earlier message %q found in new model requests", marker)
+				}
+			}
+		})
+	}
+}
+
 func TestARestoredPauseKeepsItsIdentifiersAcrossAnotherPauseAfterTheAnswer(t *testing.T) {
 	definition := definitionOf(gateEntry)
 	caller := &scripted{

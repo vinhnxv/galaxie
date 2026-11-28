@@ -59,6 +59,7 @@ export interface ActiveRun extends StreamSink {
   readonly request: RunRequest;
   readonly seen: Set<string>;
   readonly leases: Set<LeasedCall>;
+  readonly allowModelText: boolean;
   /** Whether the host asked this run for stream events. */
   readonly streaming: boolean;
   modelCalls: number;
@@ -236,7 +237,14 @@ export async function serveModel(
       ...(input.options.jsonSchema === undefined ? {} : { jsonSchema: input.options.jsonSchema }),
       [Symbol.for('galaxie.model.destination')]: lease.destination,
     };
-    call.trace = startModelTrace(run.request.trace, lease, provider, callOptions, input.messages);
+    call.trace = startModelTrace(
+      run.request.trace,
+      lease,
+      provider,
+      callOptions,
+      input.messages,
+      run.allowModelText,
+    );
     // The parser pairs an author with `stream: true`, so the author alone selects the streamed path.
     const reply =
       input.author !== undefined

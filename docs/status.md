@@ -51,6 +51,10 @@ Part (a) of [ADR-0033](adr/0033-brokered-node-and-model-spans.md) is implemented
 The shared Pyodide host path and the ADK Go host record `chat` spans for
 brokered model calls. In-memory tests exercise LangGraph Python through a
 scripted Worker and ADK Go through a scripted Worker and the reference WASM.
+Both adapters offer model text only for the latest run the prepared executor
+saw start on a session. Pyodide also requires a fresh session. The Go WASM
+tests preserve text eligibility on a known resume, including with checkpoints,
+and check omission after reload even when host policy admits `private-user`.
 Python node spans, Go agent-step spans (`galaxie-d53.8`, `galaxie-d53.9`) and
 backend readback remain follow-up work.
 
