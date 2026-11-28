@@ -75,8 +75,8 @@ for (const kind of mechanisms) {
     }
   });
 
-  test.each(['dataModel', 'child', 'catalogId'] as const)(
-    'C2: changed surface %s for ' + kind,
+  test.each(['unchanged', 'dataModel', 'child', 'catalogId'] as const)(
+    'C2: surface %s for ' + kind,
     async (field) => {
       for (const check of [true, false]) {
         const value = surfaceRecord();
@@ -105,8 +105,9 @@ for (const kind of mechanisms) {
         if (field === 'catalogId') value.catalogId = 'other';
         const response = kind === 'author' ? echoed(initialBinding) : answer;
         const events = await graph.resume(pending.interactionId, response);
-        expect(events.at(-1)).toMatchObject(check ? refusal : output([response]));
-        expect(received).toEqual(check ? [] : [response]);
+        const mismatch = check && field !== 'unchanged';
+        expect(events.at(-1)).toMatchObject(mismatch ? refusal : output([response]));
+        expect(received).toEqual(mismatch ? [] : [response]);
       }
     },
   );
@@ -148,6 +149,64 @@ test.each(modes)('C3: helper and raw stream and answer parity (%s)', async (mode
       }
     }
   }
+});
+
+test('C10: changed props with the same author ID receive the old answer', async () => {
+  const id = 'fixed';
+  let choice = 'original';
+  const received: Array<{ choice: string; response: Submission }> = [];
+  const graph = await fixture('sync', ({ helper }) => (config) => {
+    const request = question('same-question');
+    const response = helper(
+      {
+        ...request,
+        props: { ...request.props, choices: [choice], questionId: id },
+      },
+      config,
+    );
+    authoredAnswer(response, id);
+    received.push({ choice, response });
+    return [response];
+  });
+  await graph.start();
+  const pending = (await graph.pending())!;
+  expect(pending.props).toMatchObject({ choices: ['original'], questionId: id });
+  choice = 'changed';
+  const submission = echoed(id);
+  expect((await graph.resume(pending.interactionId, submission)).at(-1)).toMatchObject(
+    output([submission]),
+  );
+  expect(received).toEqual([{ choice: 'changed', response: submission }]);
+});
+
+test.each([
+  { label: 'matching reject', submission: echoed('stable', 'reject'), accepted: true },
+  { label: 'unexpected action', submission: echoed('stable', 'unexpected'), accepted: false },
+  {
+    label: 'missing ID',
+    submission: { action: 'submit', payload: { choice: 'yes' } },
+    accepted: false,
+  },
+  {
+    label: 'non-string choice',
+    submission: { action: 'submit', payload: { questionId: 'stable', choice: 1 } },
+    accepted: false,
+  },
+])('C11: author validation of $label', async ({ submission, accepted }) => {
+  const graph = await fixture('sync', ({ helper }) => (config) => {
+    const request = question('stable');
+    const response = helper(
+      { ...request, props: { ...request.props, questionId: 'stable' } },
+      config,
+    );
+    authoredAnswer(response, 'stable');
+    return [response.action];
+  });
+  await graph.start();
+  const pending = (await graph.pending())!;
+  expect((await graph.resume(pending.interactionId, submission)).at(-1)).toMatchObject(
+    accepted ? output(['reject']) : refusal,
+  );
 });
 
 for (const ordinal of [0, 1]) {
@@ -227,45 +286,56 @@ test.each([1, 2])(
   },
 );
 
-test.each(mechanisms)('C6: default ToolNode catches the %s refusal', async (kind) => {
-  let id = 'before';
-  const graph = await fixture(
-    'sync',
-    ({ helper }) =>
-      async (config) => {
-        const askingTool = tool(
-          (_, toolConfig) => {
-            const response = helper(question(id), toolConfig!);
-            if (kind === 'author') authoredAnswer(response, id);
-            return 'answered';
-          },
-          { name: 'ask', description: 'Ask a scripted question.', schema: z.object({}) },
-        );
-        const result = await new ToolNode([askingTool]).invoke(
-          {
-            messages: [
-              new AIMessage({ content: '', tool_calls: [{ id: 'call', name: 'ask', args: {} }] }),
-            ],
-          },
-          config,
-        );
-        expect(result.messages[0]).toBeInstanceOf(ToolMessage);
-        expect(result.messages[0]?.status).toBe('error');
-        return ['caught'];
-      },
-    undefined,
-    kind === 'author' ? undefined : adapterCandidate(kind),
-  );
-  await graph.start();
-  const pending = (await graph.pending())!;
-  id = 'after';
-  const events = await graph.resume(
-    pending.interactionId,
-    kind === 'author' ? echoed('before') : answer,
-  );
-  expect(events.at(-1)).toMatchObject(kind === 'author' ? output(['caught']) : refusal);
-  expect(await graph.pending()).toBeUndefined();
-});
+test.each([
+  ...mechanisms.map((kind) => ({ kind, handleToolErrors: true })),
+  { kind: 'author', handleToolErrors: false } as const,
+])(
+  'C6: $kind refusal under ToolNode with handleToolErrors=$handleToolErrors',
+  async ({ kind, handleToolErrors }) => {
+    let id = 'before';
+    const graph = await fixture(
+      'sync',
+      ({ helper }) =>
+        async (config) => {
+          const askingTool = tool(
+            (_, toolConfig) => {
+              const response = helper(question(id), toolConfig!);
+              if (kind === 'author') authoredAnswer(response, id);
+              return 'answered';
+            },
+            { name: 'ask', description: 'Ask a scripted question.', schema: z.object({}) },
+          );
+          const node = handleToolErrors
+            ? new ToolNode([askingTool])
+            : new ToolNode([askingTool], { handleToolErrors });
+          const result = await node.invoke(
+            {
+              messages: [
+                new AIMessage({ content: '', tool_calls: [{ id: 'call', name: 'ask', args: {} }] }),
+              ],
+            },
+            config,
+          );
+          expect(result.messages[0]).toBeInstanceOf(ToolMessage);
+          expect(result.messages[0]?.status).toBe('error');
+          return ['caught'];
+        },
+      undefined,
+      kind === 'author' ? undefined : adapterCandidate(kind),
+    );
+    await graph.start();
+    const pending = (await graph.pending())!;
+    id = 'after';
+    const events = await graph.resume(
+      pending.interactionId,
+      kind === 'author' ? echoed('before') : answer,
+    );
+    expect(events.at(-1)).toMatchObject(
+      kind === 'author' && handleToolErrors ? output(['caught']) : refusal,
+    );
+    if (handleToolErrors) expect(await graph.pending()).toBeUndefined();
+  },
+);
 
 test.each(modes)('C7: ordinal-zero ID-less request, unchanged and changed (%s)', async (mode) => {
   for (const kind of ['baseline', ...mechanisms] as const) {

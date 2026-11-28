@@ -26,6 +26,10 @@ Keep all multi-pause sets refused while the parallel-completion ambiguity remain
 
 Keep the engine checkpoint authoritative. If the adapter cannot establish the binding and first-creation proof from public APIs and committed state, retain the current refusal. Surface updates, deletion and recreation at a later ordinal would require separate revision-history evidence. This proposal leaves the one-pending-interaction contract in place.
 
+## Consequences
+
+Current behavior remains in place until first creation can be proved across reload and the host binding establishes ownership of the region. The narrow option keeps later-ordinal updates, deletion and recreation outside the admitted shape. Surface records in multi-pause sets stay refused, so authors keep using a separate node with a new interrupt ID per surface revision. The proposal needs no core contract change.
+
 ## Verification
 
 - Keep the C10 and N5 oracles. Live and restored multi-pause sets, later-ordinal successors, stale records, competing region claims and cases with missing first-creation proof must fail before publication or dispatch.

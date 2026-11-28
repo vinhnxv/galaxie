@@ -28,6 +28,44 @@
     "freshDispatchError": "duplicate",
     "lastOrdinalDispatchError": "stale",
     "lastInboxEntryAfterRestore": "consumed",
-    "changedQuestionReceivedAnswer": false
+    "adapterCandidatesReturnedAnswerToNodeAtChangedRequest": false,
+    "authorReceivedAnswerInNodeAtChangedRequest": true,
+    "changedQuestionUsedAnswer": false
+  },
+  "plainReplayErrorRestore": {
+    "modes": ["sync", "async", "exit"],
+    "liveError": "executor_error",
+    "afterFirstReplayedAnswer": {
+      "counts": [2, 3],
+      "savedAnswers": 1,
+      "restoredPendingIdOrdinal": 0,
+      "restoredPendingContentOrdinal": "last",
+      "freshDispatchError": "duplicate"
+    },
+    "afterSecondReplayedAnswer": {
+      "count": 3,
+      "savedAnswers": 2,
+      "adapterPendingReadError": "unsupported",
+      "coreRestoreError": "executor_error",
+      "pendingPublished": false
+    }
+  },
+  "nodeRetryDuringReplay": {
+    "modes": ["sync", "async", "exit"],
+    "deterministicQuestions": true,
+    "earlierAnswer": { "action": "reject", "payload": { "choice": "no" } },
+    "laterAnswer": { "action": "submit", "payload": { "choice": "yes" } },
+    "shippedRetry": {
+      "firstQuestionActedOnLaterAnswer": true,
+      "secondQuestionRepublishedAtOrdinal": 2
+    },
+    "withoutRetryPolicy": { "error": "executor_error", "actedOnLaterAnswer": false },
+    "authorCheckWithRetryPolicy": {
+      "laterAnswerReceivedQuestionId": "second",
+      "expectedQuestionId": "first",
+      "error": "unsupported",
+      "actedOnLaterAnswer": false
+    },
+    "authorLimit": "A node with a retryPolicy must ask at most one question. Deterministic questions are insufficient because the retry continues the interrupt counter."
   }
 }

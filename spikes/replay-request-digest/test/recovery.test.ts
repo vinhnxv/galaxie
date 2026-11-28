@@ -28,7 +28,7 @@ import {
 } from '../src/fixture.js';
 
 const mechanisms = ['envelope', 'sidecar', 'author'] as const;
-type Mechanism = (typeof mechanisms)[number];
+type Mechanism = (typeof mechanisms)[number] | 'baseline';
 const definition = defineAgentDefinition({
   id: 'spike/replay-request-digest',
   version: '1.0.0',
@@ -49,13 +49,14 @@ async function setup(
   kind: Mechanism,
   build: (ask: AskSites, host: LangGraphHost) => ReturnType<BuildNode>,
   previous?: { saver: MemorySaver; recovery: MemoryRecoveryStore; sessionId: SessionId },
+  retry = false,
 ) {
   const saver = previous === undefined ? new MemorySaver() : reopenSaver(previous.saver);
   const recovery = previous?.recovery ?? new MemoryRecoveryStore();
   const inputs: string[] = [];
   const observedCalls: string[] = [];
   let peek: (() => ReturnType<Awaited<ReturnType<typeof adapter.prepare>>['pending']>) | undefined;
-  const candidate = kind === 'author' ? undefined : adapterCandidate(kind);
+  const candidate = kind === 'envelope' || kind === 'sidecar' ? adapterCandidate(kind) : undefined;
   const adapter = createLangGraphAdapter();
   const prepare = adapter.prepare.bind(adapter);
   adapter.prepare = async (...args) => {
@@ -72,7 +73,7 @@ async function setup(
   const instance = await runtime.create(definition, {
     principalScope: 'fixture',
     agent: (host: LangGraphHost) => {
-      const graph = graphFor(mode, saver, (ask) => build(ask, host), candidate);
+      const graph = graphFor(mode, saver, (ask) => build(ask, host), candidate, retry);
       const instrumented = candidate?.instrument(graph) ?? graph;
       const transform = instrumented.transform.bind(instrumented);
       instrumented.transform = async function* (source, config) {
@@ -143,6 +144,7 @@ const responseFor = (kind: Mechanism, id: string) => ({
 test.each(modes)('D1: reopened checkpoint and accepted but unconsumed inbox (%s)', async (mode) => {
   for (const kind of mechanisms) {
     let id = 'published';
+    const returned: Submission[] = [];
     const seen: Array<{ id: string; accepted: unknown }> = [];
     const build: BuildNode =
       ({ helper }) =>
@@ -152,6 +154,7 @@ test.each(modes)('D1: reopened checkpoint and accepted but unconsumed inbox (%s)
           kind === 'author' ? { ...request, props: { ...request.props, questionId: id } } : request,
           config,
         );
+        returned.push(response);
         if (kind === 'author') authoredAnswer(response, id);
         seen.push({ id, accepted: response });
         return [response];
@@ -178,6 +181,7 @@ test.each(modes)('D1: reopened checkpoint and accepted but unconsumed inbox (%s)
     await reopened.status('failed');
     expect(reopened.getRun()?.error).toMatchObject({ code: 'unsupported' });
     expect(reopened.getRun()?.pending).toBeUndefined();
+    expect(returned).toEqual(kind === 'author' ? [responseFor(kind, 'published')] : []);
     expect(seen).toEqual([]);
     expect(await reopened.recovery.submissions(reopened.sessionId)).toMatchObject([
       { status: 'accepted' },
@@ -192,6 +196,7 @@ test.each(modes)(
       for (const count of [2, 3]) {
         let first = 'first';
         const seen: string[] = [];
+        const changedReceipts: Submission[] = [];
         const build: BuildNode =
           ({ helper }) =>
           (config) =>
@@ -203,6 +208,7 @@ test.each(modes)(
                   : request,
                 config,
               );
+              if (id === 'changed-first') changedReceipts.push(response);
               if (kind === 'author') authoredAnswer(response, id);
               seen.push(id);
               return response;
@@ -225,6 +231,7 @@ test.each(modes)(
         await original.status('failed');
         expect(original.getRun()?.error).toMatchObject({ code: 'unsupported' });
         expect(original.getRun()?.pending).toBeUndefined();
+        expect(changedReceipts).toEqual(kind === 'author' ? [responseFor(kind, 'first')] : []);
         expect(seen).not.toContain('changed-first');
         expect(await original.recovery.submissions(original.sessionId)).toMatchObject([
           ...Array.from({ length: count - 1 }, () => ({ status: 'consumed' })),
@@ -257,6 +264,160 @@ test.each(modes)(
         expect(seen).not.toContain('changed-first');
         expect(await reopened.recovery.submissions(reopened.sessionId)).toMatchObject(
           Array.from({ length: count }, () => ({ status: 'consumed' })),
+        );
+      }
+    }
+  },
+);
+
+test.each(modes)(
+  'D2 control: a plain error after replay in the shipped adapter (%s)',
+  async (mode) => {
+    for (const [count, throwAfter] of [
+      [2, 1],
+      [3, 1],
+      [3, 2],
+    ] as const) {
+      let failingResume = false;
+      const ids = ['first', 'second', 'third'].slice(0, count);
+      const firstAnswer = { action: 'reject', payload: { choice: 'first-answer' } };
+      const secondAnswer = { action: 'submit', payload: { choice: 'second-answer' } };
+      const build: BuildNode =
+        ({ helper }) =>
+        (config) =>
+          ids.map((id, index) => {
+            const response = helper(question(id), config);
+            if (failingResume && index + 1 === throwAfter)
+              throw new Error('Scripted replay error.');
+            return response;
+          });
+      const original = await setup(mode, 'baseline', build);
+      await original.instance.start({});
+      await original.status('waiting_input');
+      const firstId = original.getRun()!.pending!.interactionId;
+      await original.dispatch(firstAnswer);
+      await original.status('waiting_input');
+      if (count === 3) {
+        await original.dispatch(secondAnswer);
+        await original.status('waiting_input');
+      }
+      const last = original.getRun()!.pending!;
+      expect(last.interactionId).toBe(`${firstId}:${count - 1}`);
+      const lastAnswer = { action: 'submit', payload: { choice: 'last-answer' } };
+      failingResume = true;
+      const sent = await original.dispatch(lastAnswer);
+      await original.status('failed');
+      expect(original.getRun()?.error?.code).toBe('executor_error');
+      const tuple = await original.saver.getTuple({
+        configurable: { thread_id: original.sessionId },
+      });
+      expect(tuple?.pendingWrites).toContainEqual([
+        expect.any(String),
+        '__resume__',
+        [firstAnswer, secondAnswer].slice(0, throwAfter),
+      ]);
+      expect((await original.recovery.submissions(original.sessionId)).at(-1)?.status).toBe(
+        'accepted',
+      );
+      await original.runtime.dispose();
+      const reopened = await setup(mode, 'baseline', build, original);
+      if (throwAfter === 2) {
+        await expect(reopened.peek()).rejects.toMatchObject({ code: 'unsupported' });
+        await expect(reopened.instance.restore()).rejects.toMatchObject({ code: 'executor_error' });
+        expect(reopened.getRun()?.pending).toBeUndefined();
+      } else {
+        expect(await reopened.instance.restore()).toBeDefined();
+        await reopened.status('waiting_input');
+        const wrongPending = { ...last, interactionId: firstId };
+        expect(reopened.getRun()?.pending).toEqual(wrongPending);
+        expect(
+          await reopened.instance.dispatch({
+            ...sent,
+            ...wrongPending,
+            instanceId: reopened.instance.instanceId,
+            runId: reopened.getRun()!.runId,
+          }),
+        ).toMatchObject({ error: { code: 'duplicate' } });
+      }
+      expect(reopened.inputs).toEqual([]);
+    }
+  },
+);
+
+test.each(modes)(
+  'D8: a node retry shifts a later answer into the first question (%s)',
+  async (mode) => {
+    for (const [kind, retry] of [
+      ['baseline', true],
+      ['baseline', false],
+      ['author', true],
+    ] as const) {
+      let transient = false;
+      const acted: Submission[] = [];
+      const replayed: Submission[] = [];
+      let lastResume = false;
+      const original = await setup(
+        mode,
+        kind,
+        ({ helper }) =>
+          (config) => {
+            const first = question('first');
+            const response = helper(
+              kind === 'author'
+                ? { ...first, props: { ...first.props, questionId: 'first' } }
+                : first,
+              config,
+            );
+            if (lastResume) replayed.push(response);
+            if (kind === 'author') authoredAnswer(response, 'first');
+            if (transient) {
+              transient = false;
+              throw new Error('Scripted transient replay error.');
+            }
+            if (lastResume) acted.push(response);
+            const second = question('second');
+            return [
+              response,
+              helper(
+                kind === 'author'
+                  ? { ...second, props: { ...second.props, questionId: 'second' } }
+                  : second,
+                config,
+              ),
+            ];
+          },
+        undefined,
+        retry,
+      );
+      await original.instance.start({});
+      await original.status('waiting_input');
+      const firstId = original.getRun()!.pending!.interactionId;
+      const firstAnswer = {
+        action: 'reject',
+        payload: { ...payloadFor(kind, 'first'), choice: 'no' },
+      };
+      await original.dispatch(firstAnswer);
+      await original.status('waiting_input');
+      expect(original.getRun()?.pending).toMatchObject({
+        interactionId: `${firstId}:1`,
+        props: { id: 'second' },
+      });
+      transient = true;
+      lastResume = true;
+      const laterAnswer = responseFor(kind, 'second');
+      await original.dispatch(laterAnswer);
+      const shifted = kind === 'baseline' && retry;
+      await original.status(shifted ? 'waiting_input' : 'failed');
+      expect(replayed).toEqual(retry ? [firstAnswer, laterAnswer] : [firstAnswer]);
+      expect(acted).toEqual(shifted ? [laterAnswer] : []);
+      if (shifted) {
+        expect(original.getRun()?.pending).toMatchObject({
+          interactionId: `${firstId}:2`,
+          props: { id: 'second' },
+        });
+      } else {
+        expect(original.getRun()?.error?.code).toBe(
+          kind === 'author' ? 'unsupported' : 'executor_error',
         );
       }
     }
@@ -429,13 +590,24 @@ test.each(modes)(
       await original.dispatch(responseFor(kind, 'before'));
       await original.status('failed');
       expect(original.getRun()?.error?.code).toBe('unsupported');
-      await original.runtime.dispose();
-      const reopened = await setup(mode, kind, build, original);
-      expect(await reopened.instance.restore()).toBeDefined();
-      await reopened.status(kind === 'sidecar' ? 'succeeded' : 'failed');
-      expect(reopened.inputs).toEqual(['null']);
+      let previous = original;
+      for (let restore = 0; restore < (kind === 'author' ? 3 : 1); restore++) {
+        expect(await previous.recovery.submissions(previous.sessionId)).toMatchObject([
+          { status: 'accepted' },
+        ]);
+        await previous.runtime.dispose();
+        const reopened = await setup(mode, kind, build, previous);
+        expect(await reopened.instance.restore()).toBeDefined();
+        await reopened.status(kind === 'sidecar' ? 'succeeded' : 'failed');
+        expect(reopened.inputs).toEqual(['null']);
+        expect(reopened.getRun()?.pending).toBeUndefined();
+        expect(reopened.getRun()?.error?.code).toBe(kind === 'sidecar' ? undefined : 'unsupported');
+        previous = reopened;
+      }
       expect(seen).toEqual(kind === 'sidecar' ? ['after'] : []);
-      expect(reopened.getRun()?.error?.code).toBe(kind === 'sidecar' ? undefined : 'unsupported');
+      expect(await previous.recovery.submissions(previous.sessionId)).toMatchObject([
+        { status: kind === 'sidecar' ? 'consumed' : 'accepted' },
+      ]);
     }
   },
 );

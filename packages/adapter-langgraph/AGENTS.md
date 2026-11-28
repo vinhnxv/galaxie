@@ -34,7 +34,7 @@ The role and provider must already be declared and bound by the host.
 - Put `host.langchain.decide` and `gateDecision` in separate nodes, storing answers in
   state: an interrupted node re-runs from its start on resume. Gate thresholds and
   interaction text are host-authored; a decision can add a question, never remove a confirmation.
-- Several strict four-field requests may pause in one top-level node, one at a time, with checkpoint-derived ordinal IDs; see [repeated requests](README.md#several-requests-in-one-node). A single ID-less request uses a verified root task and bare resume; see [ID-less limits](README.md#id-less-interrupts). New surface revisions use a later node and a new interrupt ID, never an in-place pending update.
+- Several strict four-field requests may pause in one top-level node without a `retryPolicy`, one at a time, with checkpoint-derived ordinal IDs. See [repeated requests](README.md#several-requests-in-one-node). A single ID-less request uses a verified root task and bare resume. See [ID-less limits](README.md#id-less-interrupts). New surface revisions use a later node and a new interrupt ID.
 - Compile graphs with `host.langchain.checkpointer()` and call tools through
   `host.capabilities.call(name, input, config)`.
 - Pass node `config` to every capability call: its full checkpoint task namespace
@@ -69,19 +69,25 @@ The role and provider must already be declared and bound by the host.
 | Parallel interrupts | **Refused** | [Spike N5](../../spikes/parallel-interrupts/README.md#native-probes) could not distinguish a completed no-write sibling from a stale interrupt. Ask before fan-out or serialize pausing branches. |
 | Static breakpoints | **Alternative** | [Gate conformance](../../tests/conformance/README.md#static-breakpoint-refusal-and-gate-replacement) covers prepare-time and runtime refusals and the explicit continue/reject gate with reload. |
 | ID-less interrupts | **Supported** for one strict root-task question | [ID-less conformance](../../tests/conformance/README.md#id-less-interrupts) exercises task-derived IDs, bare resume and reload. Use complete config instead of throwing `NodeInterrupt` or raw `GraphInterrupt`. |
-| Several requests in one node | **Supported** for top-level ID-bearing four-field requests | [Repeated-request conformance](../../tests/conformance/README.md#several-requests-in-one-node) covers ordinal IDs, all durability modes and reopen at both pauses. [Replay binding](README.md#replay-binding-and-the-author-side-check) has an author-side alternative. |
+| Several requests in one node | **Supported** for top-level ID-bearing four-field requests without `retryPolicy` | Deterministic questions are insufficient with retries. [Spike D8](../../spikes/replay-request-digest/README.md#probe-results) shifted the later answer to the earlier question. [Repeated-request conformance](../../tests/conformance/README.md#several-requests-in-one-node) covers ordinal IDs, durability and reopen within the supported shape. |
 | LangGraph Python model-chosen tool calls | **Alternative** through checked text | Native tool-call parts and `bind_tools` remain refused. [Python tool-call measurements](../../tests/conformance/README.md#langgraph-python-tool-call-measurements) cover an author-validated text request, a direct broker call and browser reloads. |
 
-Several strict four-field requests in one top-level node are supported, with the
-first raw interrupt ID preserved and later IDs derived from committed resume values.
+Several strict four-field requests in one top-level node without a `retryPolicy`
+are supported, with the first raw interrupt ID preserved and later IDs derived
+from committed resume values. A node with a `retryPolicy` must ask at most one
+question. Determinism is insufficient because the retried attempt continues the
+interrupt counter.
 Parallel interrupts, repeated child-graph pauses, later-ordinal surface records and
 repeated ID-less requests remain unsupported. Hosts answer snapshot pending IDs;
 the adapter validates each ID and resumes under the raw engine key.
-An error after an answered request in a node that asks again ends the run
-`unsupported`: LangGraph's retained error marker makes the new question ambiguous.
-Errored tasks with zero or one committed answer keep the bare ID; a committed
-answer is replayed with `null` input, never appended again. Error markers with two
-or more committed answers are refused. See [the error-retry limit](README.md#several-requests-in-one-node).
+When an error follows replay of all committed answers, a saved single answer
+keeps the bare ID and retries with `null` input. The tested retry that reaches a
+second question ends `unsupported`. When the error leaves two or more answers
+saved, the adapter refuses the pending read. In the two- and three-question
+plain-error probes, throwing immediately after the first replayed answer left
+only that answer saved. The run ended `executor_error`, and restore could publish
+the later question under the first ID, where dispatch returned `duplicate`.
+See [the error and restore limits](README.md#several-requests-in-one-node).
 One strict ID-less request on a root checkpoint task is supported, including the
 measured body-invoked child with no child namespace; compiled child namespaces are
 refused. Exact valid NodeInterrupt/raw GraphInterrupt requests publish once and

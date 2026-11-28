@@ -93,9 +93,10 @@ third interaction. Adapter tests also cover three requests, repeated reads, forg
 IDs, missing registration hooks, registration before publication, abort identity,
 invalid requests and the retained surface/parallel/child/ID-less refusals.
 
-Error-marker tests on LangGraph 1.5.1 retain existing single-question recovery:
-zero or one committed answer keeps the bare ID, while two or more fail fixed
-`unsupported`. Retrying an already committed answer uses null input and leaves
+The LangGraph 1.5.1 error-marker tests that throw after replaying all committed
+answers retain the bare ID with one saved answer and return `unsupported` on
+pending reads with two saved answers. The zero-answer marker also keeps the
+bare ID. Retrying an already committed single answer uses null input and leaves
 the resume list unchanged. If that retry reaches another question, it fails
 `unsupported`: the same retained error marker and resume count describe both
 the stale answered pause and the new question, so identity is ambiguous.
@@ -107,12 +108,24 @@ The [scripted Node spike](../../spikes/replay-request-digest/README.md) records
 both delivered an earlier answer to a changed question. The envelope prototype
 changed raw `interrupt()` answers and sent binding text to the restored-data hook.
 The sidecar prototype lost bindings across restore, including on a null-input
-retry. Both also exposed an existing recovery ambiguity after refusing a replay
-at a later answer. The fresh instance could show the later question under the
-first ID, and answering it failed `duplicate`.
+retry. All three candidates, including the author-side check, exposed a restore
+ambiguity after refusing the first replayed answer while answering a later
+question. A plain error thrown immediately after the first replayed answer in
+the shipped adapter ended `executor_error` and left only that answer saved.
+Restore showed the second or third question under the first ID, and answering
+it returned `duplicate`. A three-question control that threw after replaying
+two answers failed restore without publication.
 
-The author-side echo check catches a changed question before the participating
-node acts on it. A node can skip the check by skipping the question or by resuming
-at a raw call, and default tool error handling or a catch can continue after a
-refusal. No request binding ships. [ADR-0034](0034-surfaces-in-multi-pause-sets-and-later-ordinals.md)
+Use at most one question in a node with a `retryPolicy`. In all three durability
+modes, a transient error after the first replayed answer shifted the later
+answer to the first question because the retry continued the interrupt counter,
+even though the questions were deterministic.
+
+The author-side echo check refuses a changed question ID before the participating
+node acts on it. It also refused the mismatched ID in the retry probe.
+Changed content under the same ID still receives the old answer. Derive the ID
+from every field whose change must be refused. A node can skip the check by
+skipping the question or by resuming at a raw call, and default tool error
+handling or a catch can continue after a refusal. No request binding ships.
+[ADR-0034](0034-surfaces-in-multi-pause-sets-and-later-ordinals.md)
 is Proposed and records the verification needed to revisit Q3.

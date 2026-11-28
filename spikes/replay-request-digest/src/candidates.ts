@@ -116,6 +116,7 @@ export function adapterCandidate(kind: 'envelope' | 'sidecar', check = true): Ca
 export function authoredAnswer(submission: Submission, expectedId: string, check = true): string {
   const payload = submission.payload;
   if (
+    (submission.action !== 'submit' && submission.action !== 'reject') ||
     typeof payload !== 'object' ||
     payload === null ||
     !('choice' in payload) ||

@@ -131,6 +131,7 @@ export function graphFor(
   saver: MemorySaver,
   build: BuildNode,
   candidate?: Candidate,
+  retry = false,
 ): LangGraphGraph {
   const sites: AskSites = {
     helper: requestInteraction,
@@ -139,7 +140,11 @@ export function graphFor(
   };
   const run = build(candidate?.wrap(sites) ?? sites);
   return new StateGraph(Annotation.Root({ answers: Annotation<unknown[]> }))
-    .addNode('questions', async (_, config) => ({ answers: await run(config) }))
+    .addNode('questions', async (_, config) => ({ answers: await run(config) }), {
+      ...(retry
+        ? { retryPolicy: { initialInterval: 1, maxAttempts: 2, jitter: false, logWarning: false } }
+        : {}),
+    })
     .addEdge(START, 'questions')
     .addEdge('questions', END)
     .compile({ checkpointer: saver })
