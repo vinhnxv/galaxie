@@ -78,9 +78,9 @@ The implementation follow-up must add Node and Chromium conformance cases with n
 ### Shipped implementation evidence (2026-11-14)
 
 The adapter now implements the measured top-level four-field repeated-request
-mapping, without a core contract change. The earlier "implementation pending"
-statements describe the state at acceptance; the Decision and Recorded outcomes
-above retain that history. The [conformance evidence](../../tests/conformance/README.md#several-requests-in-one-node)
+mapping for nodes without a `retryPolicy`. It required no core contract change.
+The earlier "implementation pending" statements describe the state at acceptance.
+The [conformance evidence](../../tests/conformance/README.md#several-requests-in-one-node)
 adds one native golden, zero-difference galaxie Node and Chromium comparisons,
 recovery around both answers under `sync`, `async` and `exit`, and reopened
 Chromium IndexedDB at ordinals zero and one. Existing goldens, the compatibility

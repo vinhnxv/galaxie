@@ -946,6 +946,10 @@ pnpm exec vitest run --project 'browser (chromium)' tests/conformance/idless.tes
 
 ## Several requests in one node
 
+This coverage uses top-level nodes without a `retryPolicy`. The
+[replay retry probe](../../spikes/replay-request-digest/README.md#probe-results)
+shows why deterministic questions are insufficient in a node with a retry policy.
+
 The separate [`interrupt-twice` registry](cases/interrupt-twice.ts) leaves the
 original twelve cases, Python port and compatibility matrix unchanged.
 [`interrupt-twice.node.test.ts`](interrupt-twice.node.test.ts) owns the one new
@@ -959,8 +963,10 @@ checks host IDs against the known answer count, not adapter derivation code.
 covers two and three requests, ten stable reads, reversed saver writes, raw-key
 resume payloads, missing hooks, registration before return, forged and answered
 IDs, abort identity, invalid values, stale writes and retained refusal guards.
-Error-marker tests preserve the bare ID with zero or one committed answer and
-refuse two or more. Retrying after one answered request leaves exactly one saved
+In the error-marker tests that throw after replaying all committed answers, one
+saved answer preserves the bare ID and two saved answers make the pending read
+fail `unsupported`. The zero-answer marker also preserves the bare ID. Retrying
+after one answered request leaves exactly one saved
 answer, reaches the second question without answering it, and ends with fixed
 `unsupported` because the retained error marker cannot distinguish its identity.
 The unchanged reconciliation and single-question recovery tests retain their meaning.
