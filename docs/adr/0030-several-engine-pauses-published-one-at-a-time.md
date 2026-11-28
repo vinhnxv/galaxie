@@ -78,9 +78,10 @@ The implementation follow-up must add Node and Chromium conformance cases with n
 ### Shipped implementation evidence (2026-11-14)
 
 The adapter now implements the measured top-level four-field repeated-request
-mapping, without a core contract change. The earlier "implementation pending"
-statements describe the state at acceptance; the Decision and Recorded outcomes
-above retain that history. The [conformance evidence](../../tests/conformance/README.md#several-requests-in-one-node)
+mapping for the [supported sequential shape with default node options and `compile({ checkpointer })`](../../packages/adapter-langgraph/README.md#several-requests-in-one-node).
+It required no core contract change.
+The earlier "implementation pending" statements describe the state at acceptance.
+The [conformance evidence](../../tests/conformance/README.md#several-requests-in-one-node)
 adds one native golden, zero-difference galaxie Node and Chromium comparisons,
 recovery around both answers under `sync`, `async` and `exit`, and reopened
 Chromium IndexedDB at ordinals zero and one. Existing goldens, the compatibility
@@ -93,9 +94,40 @@ third interaction. Adapter tests also cover three requests, repeated reads, forg
 IDs, missing registration hooks, registration before publication, abort identity,
 invalid requests and the retained surface/parallel/child/ID-less refusals.
 
-Error-marker tests on LangGraph 1.5.1 retain existing single-question recovery:
-zero or one committed answer keeps the bare ID, while two or more fail fixed
-`unsupported`. Retrying an already committed answer uses null input and leaves
-the resume list unchanged. If that retry reaches another question, it fails
-`unsupported`: the same retained error marker and resume count describe both
-the stale answered pause and the new question, so identity is ambiguous.
+The [error and restore rules](../../packages/adapter-langgraph/README.md#restoring-after-an-error)
+cover null-input replay and the refusal of another interrupt during that retry.
+
+### Replay binding spike (2026-11-28)
+
+The [scripted Node spike](../../spikes/replay-request-digest/README.md) records
+**alternative** for Q2. The shipped single-pause and repeated-request implementations
+both delivered an earlier answer to a changed question. The envelope prototype
+changed raw `interrupt()` answers and sent binding text to the restored-data hook.
+The sidecar prototype lost bindings across restore, including on a null-input
+retry. All three candidates, including the author-side check, could restore a
+later question under the first ID after refusing the first replayed answer.
+Dispatch returned `duplicate`. A plain error at the same point also reproduced
+the [wrong-ID restore](../../packages/adapter-langgraph/README.md#restoring-after-an-error).
+
+Several requests are supported only in the [sequential, deterministic shape with default node options and `compile({ checkpointer })`](../../packages/adapter-langgraph/README.md#several-requests-in-one-node).
+In-task retries, swallowed pauses and concurrent asks can apply answers to
+unshown questions. Outside the several-requests shape, a `retryPolicy` on the node that makes the question call itself or the graph that holds it allows at most one question and
+can still re-interrupt with `unsupported` after an error following the replayed
+answer. Put retried work in a later node.
+Keep every retry policy off parent nodes and parent graphs that contain an asking node as a subgraph, even for a single question. A retry there runs the child graph's question calls again and can drop a new reject and apply an old approval. The spike did not measure a retry on a parent node or parent graph.
+Never re-invoke a question call within a task, including through `withRetry()` or
+a try/catch retry loop, even for a single question and even if the catch rethrows
+the pause. A retry can drop a new reject and apply an old approval.
+See [retry limits](../../packages/adapter-langgraph/README.md#keep-retries-out-of-asking-tasks).
+
+Keep asking nodes, and every parent node that contains them as a subgraph, uncached, even for a single question. A shared cache can reuse an earlier session's answer without publishing the question. [D13](../../spikes/replay-request-digest/README.md#probe-results) measured a directly asking node; the spike did not measure a cached parent node. See [Keep asking nodes uncached](../../packages/adapter-langgraph/README.md#keep-asking-nodes-uncached).
+
+The [author-side check](../../packages/adapter-langgraph/README.md#replay-binding-and-the-author-side-check)
+refuses a changed question ID before use at participating calls. Changed content
+under the same ID still receives the old answer. A skipped question can silently
+discard a reject, a raw call receives the unchecked submission, and a caught
+refusal, including default `ToolNode` error handling, can let work continue.
+Only a capability bound with `approval: 'confirm'` gates its write regardless
+of replay. No request binding ships.
+[ADR-0034](0034-surfaces-in-multi-pause-sets-and-later-ordinals.md)
+is Proposed and records the verification needed to revisit Q3.

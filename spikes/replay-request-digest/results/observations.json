@@ -1,0 +1,172 @@
+{
+  "mixedShift": {
+    "ordinals": [0, 1],
+    "mode": "sync",
+    "helperToRaw": {
+      "baseline": { "action": "submit", "payload": { "choice": "yes" } },
+      "envelope": {
+        "binding": "{\"component\":\"tests.Question/v1\",\"props\":{\"choices\":[\"yes\",\"no\"],\"id\":\"published\"},\"surfaceId\":\"main\",\"viewRevision\":\"v1\"}",
+        "answer": { "action": "submit", "payload": { "choice": "yes" } }
+      },
+      "sidecar": { "action": "submit", "payload": { "choice": "yes" } },
+      "author": { "action": "submit", "payload": { "questionId": "published", "choice": "yes" } }
+    },
+    "rawToHelper": {
+      "baseline": { "action": "submit", "payload": { "choice": "yes" } },
+      "envelope": "unsupported before helper return",
+      "sidecar": "unsupported before helper return",
+      "author": "unsupported before application use"
+    }
+  },
+  "laterRefusalRestore": {
+    "modes": ["sync", "async", "exit"],
+    "counts": [2, 3],
+    "candidates": ["envelope", "sidecar", "author"],
+    "liveError": "unsupported",
+    "restoredPendingIdOrdinal": 0,
+    "restoredPendingContentOrdinal": "last",
+    "freshDispatchError": "duplicate",
+    "lastOrdinalDispatchError": "duplicate",
+    "lastInboxEntryAfterRestore": "consumed",
+    "adapterCandidatesReturnedAnswerToNodeAtChangedRequest": false,
+    "authorReceivedAnswerInNodeAtChangedRequest": true,
+    "changedQuestionUsedAnswer": false
+  },
+  "plainReplayErrorRestore": {
+    "modes": ["sync", "async", "exit"],
+    "liveError": "executor_error",
+    "afterFirstReplayedAnswer": {
+      "counts": [2, 3],
+      "savedAnswers": 1,
+      "restoredPendingIdOrdinal": 0,
+      "restoredPendingContentOrdinal": "last",
+      "freshDispatchError": "duplicate"
+    },
+    "afterSecondReplayedAnswer": {
+      "count": 3,
+      "savedAnswers": 2,
+      "adapterPendingReadError": "unsupported",
+      "coreRestoreError": "executor_error",
+      "pendingPublished": false
+    }
+  },
+  "nodeRetryDuringReplay": {
+    "modes": ["sync", "async", "exit"],
+    "maxAttempts": 2,
+    "twoQuestionPolicySources": ["node", "setNodeDefaults", "compiledGraph"],
+    "deterministicQuestions": true,
+    "earlierAnswer": { "action": "reject", "payload": { "choice": "no" } },
+    "laterAnswer": { "action": "submit", "payload": { "choice": "yes" } },
+    "shippedRetry": {
+      "firstQuestionActedOnLaterAnswer": true,
+      "secondQuestionRepublishedAtOrdinal": 2
+    },
+    "withoutRetryPolicy": { "error": "executor_error", "actedOnLaterAnswer": false },
+    "authorCheckWithRetryPolicy": {
+      "laterAnswerReceivedQuestionId": "second",
+      "expectedQuestionId": "first",
+      "error": "unsupported",
+      "actedOnLaterAnswer": false
+    },
+    "singleQuestionNodePolicy": {
+      "attemptsOnResume": 2,
+      "liveError": "unsupported",
+      "actedBeforeRestore": false,
+      "inboxBeforeRestore": "accepted",
+      "restoreStatus": "succeeded",
+      "restoredAnswerUsed": true,
+      "inboxAfterRestore": "consumed"
+    }
+  },
+  "inTaskRetry": {
+    "modes": ["sync", "async", "exit"],
+    "runnableStopAfterAttempt": 2,
+    "twoQuestions": {
+      "tryCatch": {
+        "laterAnswerUsedAtFirstQuestion": true,
+        "secondQuestionRepublishedAtOrdinal": 2
+      },
+      "withRetry": {
+        "plainErrorThrown": false,
+        "publishedQuestionIds": ["first", "first"],
+        "secondAnswerUsedAtUnpublishedSecondQuestion": true,
+        "status": "succeeded"
+      }
+    },
+    "oneQuestion": {
+      "retryShapes": ["tryCatch", "withRetry"],
+      "reaskedOrdinal": 1,
+      "replayedActions": ["submit", "submit"],
+      "actedOnOriginalApproval": true,
+      "checkedMatchingQuestionId": true,
+      "status": "succeeded"
+    },
+    "authorLimit": "Question calls must not be invoked again within one task outside normal resume replay. Outside the several-requests shape, a retryPolicy on the node that makes the question call itself or the graph that holds it allows at most one question. Put retried work in a later node. Keep every retry policy off parent nodes and parent graphs that contain an asking node as a subgraph, even for a single question. A retry there runs the child graph's question calls again and can drop a new reject and apply an old approval. The spike did not measure a retry on a parent node or parent graph. See [retry limits](https://github.com/vinhnxv/galaxie/blob/main/packages/adapter-langgraph/README.md#keep-retries-out-of-asking-tasks)."
+  },
+  "sidecarReopenBetweenAnswers": {
+    "modes": ["sync", "async", "exit"],
+    "firstChangedToMatchSecond": { "earlierAnswerDelivered": true, "status": "succeeded" },
+    "firstChangedToMatchNeither": { "earlierAnswerDelivered": false, "error": "unsupported" }
+  },
+  "concurrentAsking": {
+    "modes": ["sync", "async", "exit"],
+    "mechanisms": ["Promise.all", "ToolNode"],
+    "orderReversed": {
+      "shownQuestions": ["B", "B"],
+      "receivedApprovals": ["A"],
+      "receivedRejects": ["B"],
+      "status": "succeeded"
+    },
+    "stableOrder": {
+      "shownQuestions": ["B", "A"],
+      "receivedApprovals": ["B"],
+      "receivedRejects": ["A"],
+      "status": "succeeded"
+    },
+    "parallelRunnables": "unmeasured"
+  },
+  "swallowedPause": {
+    "modes": ["sync", "async", "exit"],
+    "catchWithDefault": {
+      "shownQuestions": ["B", "B"],
+      "receivedApprovals": ["A"],
+      "receivedRejects": ["B"],
+      "status": "succeeded"
+    },
+    "rethrow": {
+      "shownQuestions": ["A", "B"],
+      "receivedApprovals": ["A"],
+      "receivedRejects": ["B"],
+      "status": "succeeded"
+    },
+    "nonAskingFallback": { "published": false, "output": ["fallback"] },
+    "withoutFallback": { "published": true, "outputMatchesAnswer": true },
+    "fallbackTakenAfterPlainError": "unmeasured",
+    "nodeErrorHandler": "unmeasured"
+  },
+  "cachedAskingNode": {
+    "modes": ["sync", "async", "exit"],
+    "questionCounts": [1, 2],
+    "policySources": ["node", "setNodeDefaults"],
+    "secondSessionWithSharedCache": {
+      "status": "succeeded",
+      "askingBodyExecutions": 0,
+      "publishedQuestion": false,
+      "acceptedSubmissions": 0,
+      "storedAnswers": "first session approvals"
+    },
+    "secondSessionWithoutCache": {
+      "status": "succeeded",
+      "publishedQuestion": true,
+      "storedAnswers": "second session rejects"
+    }
+  },
+  "singleQuestionAuthorRefusal": {
+    "modes": ["sync", "async", "exit"],
+    "freshRestoreAttempts": 3,
+    "inboxAfterRestore": "accepted",
+    "adoptedStartError": "invalid",
+    "originalInstanceStart": "succeeded",
+    "newSessionStart": "succeeded"
+  }
+}

@@ -54,6 +54,7 @@ Each ADR records one decision for galaxie: the context, the decision, the altern
 | [0031](0031-declarative-host-configuration.md) | Declarative host configuration for agent wiring | Proposed |
 | [0032](0032-development-text-on-agent-root-spans.md) | Development text on agent root spans | Proposed |
 | [0033](0033-brokered-node-and-model-spans.md) | Node and model spans at brokered executor boundaries | Proposed |
+| [0034](0034-surfaces-in-multi-pause-sets-and-later-ordinals.md) | Surface records in multi-pause sets and at later ordinals | Proposed |
 
 ## Template
 
