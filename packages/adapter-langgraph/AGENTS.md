@@ -74,9 +74,10 @@ The role and provider must already be declared and bound by the host.
 
 Keep questions sequential in a dedicated node. Rethrow the error in a catch when
 `isGraphInterrupt(error)` is true and keep `withFallbacks()` off asking calls.
-Put retryable work in a later node. An effective `retryPolicy` allows at
-most one question and can still end `unsupported` if the tested post-answer
+Put retryable work in a later node. Outside the several-requests shape, a `retryPolicy` on the node that makes the question call itself or the graph that holds it allows at most one question
+and can still end `unsupported` if the tested post-answer
 error causes the retry to pause again. See [asking limits](README.md#several-requests-in-one-node).
+Keep every retry policy off parent nodes and parent graphs that contain an asking node as a subgraph, even for a single question. A retry there runs the child graph's question calls again and can drop a new reject and apply an old approval. The spike did not measure a retry on a parent node or parent graph.
 Never re-invoke a question call within a task, including through `withRetry()` or
 a try/catch retry loop, even for a single question and even if the catch rethrows
 the pause. A retry can drop a new reject and apply an old approval.

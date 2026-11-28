@@ -295,6 +295,7 @@ with memory checkpoints on Node/Chromium and reopened IndexedDB in Chromium;
 a completed reject restores no pending interaction.
 
 Keep gate nodes and their parent nodes uncached; see [Keep asking nodes uncached](#keep-asking-nodes-uncached).
+Keep every retry policy off their parent nodes and parent graphs; see [retry limits](#keep-retries-out-of-asking-tasks).
 
 A gate's `continue` is never a write approval. Writes still require
 `approval: 'confirm'` and host confirmation coverage. See the
@@ -400,10 +401,8 @@ control asked again and stored the second session's answers.
 Question calls must not be invoked again within one task outside LangGraph's
 normal checkpoint replay on resume. Do not wrap an asking node or a question call
 in `Runnable.withRetry()` or a try/catch retry loop, even for a single question or
-when a catch rethrows the pause. Deterministic questions are insufficient. Outside
-the several-requests shape, ask at most one question in a node with a `retryPolicy`,
-whether set on the node, inherited from `setNodeDefaults` or set on the compiled
-graph itself. Put work that needs retries in a separate node after the asking node.
+when a catch rethrows the pause. Deterministic questions are insufficient.
+Outside the several-requests shape, a node that makes the question call itself may have a `retryPolicy` only when it asks at most one question, whether the policy is set on the node, inherited from `setNodeDefaults` or set on the compiled graph that holds the node. Keep every retry policy off parent nodes and parent graphs that contain an asking node as a subgraph, even for a single question. A retry there runs the child graph's question calls again and can drop a new reject and apply an old approval. The spike did not measure a retry on a parent node or parent graph. Put work that needs retries in a separate node of the same graph, after the asking node.
 
 In the [shipped-adapter probes](../../spikes/replay-request-digest/README.md#probe-results)
 under `sync`, `async` and `exit`, a node policy or a try/catch retry continued the

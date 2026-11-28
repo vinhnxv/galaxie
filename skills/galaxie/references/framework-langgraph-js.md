@@ -30,7 +30,8 @@ rethrow the error in a catch when `isGraphInterrupt(error)` is true, and keep
 Never re-invoke a question call within a task, including through `withRetry()` or
 a try/catch retry loop, even for a single question and even if the catch rethrows
 the pause. A retry can drop a new reject and apply an old approval.
-See [retry limits](https://github.com/vinhnxv/galaxie/blob/main/packages/adapter-langgraph/README.md#keep-retries-out-of-asking-tasks).
+
+Outside the several-requests shape, a `retryPolicy` on the node that makes the question call itself or the graph that holds it allows at most one question. Keep every retry policy off parent nodes and parent graphs that contain an asking node as a subgraph, even for a single question. A retry there runs the child graph's question calls again and can drop a new reject and apply an old approval. The spike did not measure a retry on a parent node or parent graph. See [retry limits](https://github.com/vinhnxv/galaxie/blob/main/packages/adapter-langgraph/README.md#keep-retries-out-of-asking-tasks).
 
 Keep asking nodes, and every parent node that contains them as a subgraph, uncached, even for a single question. A shared cache can reuse an earlier session's answer without publishing the question. [D13](https://github.com/vinhnxv/galaxie/blob/main/spikes/replay-request-digest/README.md#probe-results) measured a directly asking node; the spike did not measure a cached parent node. See [Keep asking nodes uncached](https://github.com/vinhnxv/galaxie/blob/main/packages/adapter-langgraph/README.md#keep-asking-nodes-uncached).
 

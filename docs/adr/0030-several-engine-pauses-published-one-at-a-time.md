@@ -111,9 +111,10 @@ the [wrong-ID restore](../../packages/adapter-langgraph/README.md#restoring-afte
 
 Several requests are supported only in the [sequential, deterministic shape with default node options and `compile({ checkpointer })`](../../packages/adapter-langgraph/README.md#several-requests-in-one-node).
 In-task retries, swallowed pauses and concurrent asks can apply answers to
-unshown questions. An effective `retryPolicy` allows at most one question and
+unshown questions. Outside the several-requests shape, a `retryPolicy` on the node that makes the question call itself or the graph that holds it allows at most one question and
 can still re-interrupt with `unsupported` after an error following the replayed
 answer. Put retried work in a later node.
+Keep every retry policy off parent nodes and parent graphs that contain an asking node as a subgraph, even for a single question. A retry there runs the child graph's question calls again and can drop a new reject and apply an old approval. The spike did not measure a retry on a parent node or parent graph.
 Never re-invoke a question call within a task, including through `withRetry()` or
 a try/catch retry loop, even for a single question and even if the catch rethrows
 the pause. A retry can drop a new reject and apply an old approval.

@@ -101,7 +101,7 @@
       "checkedMatchingQuestionId": true,
       "status": "succeeded"
     },
-    "authorLimit": "Question calls must not be invoked again within one task outside normal resume replay. An effective retryPolicy allows at most one question. Put retried work in a later node."
+    "authorLimit": "Question calls must not be invoked again within one task outside normal resume replay. Outside the several-requests shape, a retryPolicy on the node that makes the question call itself or the graph that holds it allows at most one question. Put retried work in a later node. Keep every retry policy off parent nodes and parent graphs that contain an asking node as a subgraph, even for a single question. A retry there runs the child graph's question calls again and can drop a new reject and apply an old approval. The spike did not measure a retry on a parent node or parent graph. See [retry limits](https://github.com/vinhnxv/galaxie/blob/main/packages/adapter-langgraph/README.md#keep-retries-out-of-asking-tasks)."
   },
   "sidecarReopenBetweenAnswers": {
     "modes": ["sync", "async", "exit"],
