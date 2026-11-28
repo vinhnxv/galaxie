@@ -1,0 +1,33 @@
+{
+  "mixedShift": {
+    "ordinals": [0, 1],
+    "mode": "sync",
+    "helperToRaw": {
+      "baseline": { "action": "submit", "payload": { "choice": "yes" } },
+      "envelope": {
+        "binding": "{\"component\":\"tests.Question/v1\",\"props\":{\"choices\":[\"yes\",\"no\"],\"id\":\"published\"},\"surfaceId\":\"main\",\"viewRevision\":\"v1\"}",
+        "answer": { "action": "submit", "payload": { "choice": "yes" } }
+      },
+      "sidecar": { "action": "submit", "payload": { "choice": "yes" } },
+      "author": { "action": "submit", "payload": { "questionId": "published", "choice": "yes" } }
+    },
+    "rawToHelper": {
+      "baseline": { "action": "submit", "payload": { "choice": "yes" } },
+      "envelope": "unsupported before helper return",
+      "sidecar": "unsupported before helper return",
+      "author": "unsupported before application use"
+    }
+  },
+  "laterRefusalRestore": {
+    "modes": ["sync", "async", "exit"],
+    "counts": [2, 3],
+    "candidates": ["envelope", "sidecar", "author"],
+    "liveError": "unsupported",
+    "restoredPendingIdOrdinal": 0,
+    "restoredPendingContentOrdinal": "last",
+    "freshDispatchError": "duplicate",
+    "lastOrdinalDispatchError": "stale",
+    "lastInboxEntryAfterRestore": "consumed",
+    "changedQuestionReceivedAnswer": false
+  }
+}
