@@ -18,6 +18,8 @@ import { createSpanRecorder, serializeSpans } from '../../core/test/span-tree.js
 import { createMockLatch, MockChatModel } from '../../models/src/mock.js';
 import { adapterFailure } from '../src/errors.js';
 import { createGoAdapter, type GoAgent } from '../src/index.js';
+import { MAX_BRIDGE_BYTES } from '../src/protocol.js';
+import * as goStream from '../src/stream.js';
 import { MAX_DELTA_LENGTH } from '../src/stream.js';
 import {
   collect,
@@ -79,6 +81,7 @@ async function harness(
     readonly traceText?: boolean;
     readonly budgets?: RuntimeOptions['budgets'];
     readonly credential?: string;
+    readonly wrapLease?: (lease: ModelCall) => ModelCall;
   } = {},
 ) {
   const worker = new FakeGoWorker(program, workerOptions);
@@ -86,8 +89,9 @@ async function harness(
   adjust(model);
   const adapter = createGoAdapter({ createWorker: () => worker });
   const pauseMs = streaming.pauseMs;
+  const wrapLease = streaming.wrapLease;
   const executor =
-    pauseMs === undefined
+    pauseMs === undefined && wrapLease === undefined
       ? adapter
       : {
           ...adapter,
@@ -97,9 +101,20 @@ async function harness(
               ...prepared,
               run: (request: Parameters<typeof prepared.run>[0]) =>
                 (async function* () {
-                  for await (const event of prepared.run(request)) {
+                  const observed =
+                    wrapLease === undefined
+                      ? request
+                      : {
+                          ...request,
+                          models: {
+                            begin: async (...args: Parameters<typeof request.models.begin>) =>
+                              wrapLease(await request.models.begin(...args)),
+                          },
+                        };
+                  for await (const event of prepared.run(observed)) {
                     yield event;
-                    await new Promise<void>((resolve) => setTimeout(resolve, pauseMs));
+                    if (pauseMs !== undefined)
+                      await new Promise<void>((resolve) => setTimeout(resolve, pauseMs));
                   }
                 })(),
             };
@@ -1028,6 +1043,104 @@ test.each(['provider', 'blocked', 'budget'] as const)(
     }
   },
 );
+
+test.each([
+  { scenario: 'unoffered tool', content: 'reply', tool: 'unoffered', code: 'invalid' },
+  {
+    scenario: 'non-string content',
+    content: [{ type: 'text' as const, text: 'reply' }],
+    code: 'unsupported',
+  },
+  { scenario: 'oversized reply', content: 'x'.repeat(MAX_BRIDGE_BYTES), code: 'unsupported' },
+  { scenario: 'cancel during tool marker', content: 'reply', tool: 'search', code: 'cancelled' },
+])('settles a dispatched model span for $scenario', async ({ content, tool, code }) => {
+  const cancel = code === 'cancelled';
+  const tools = [
+    { type: 'function', function: { name: 'search', parameters: { type: 'object' } } },
+  ];
+  const releaseMarker = Promise.withResolvers<void>();
+  const emitMarker = goStream.emitMarker;
+  const marker = cancel
+    ? vi.spyOn(goStream, 'emitMarker').mockImplementation(async (sink, step, name) => {
+        await emitMarker(sink, step, name);
+        // Keep the bridge call in flight until the consumer cancels on seeing the marker.
+        await releaseMarker.promise;
+      })
+    : undefined;
+  const end = vi.fn<ModelCall['end']>();
+  const fail = vi.fn<ModelCall['fail']>();
+  const { instance, runtime, worker, chats } = await harness(
+    (api) =>
+      Promise.race([
+        api.call('model', modelPayload('hello', { tools })).then(
+          () => okResult('done'),
+          (error: Error) => failResult(error.message),
+        ),
+        api.cancelled.then(() => failResult('cancelled')),
+      ]),
+    {},
+    {},
+    undefined,
+    (model) => {
+      const bound = {
+        invoke: async () =>
+          new AIMessage({
+            content,
+            tool_calls: tool === undefined ? [] : [{ id: 'call', name: tool, args: {} }],
+          }),
+      };
+      model.bindTools = vi.fn(() => bound as unknown as MockChatModel);
+    },
+    {
+      stream: cancel,
+      traceText: true,
+      wrapLease: (lease) => ({
+        ...lease,
+        get outputSafetyOutcome() {
+          return lease.outputSafetyOutcome;
+        },
+        end: (usage) => {
+          end(usage);
+          lease.end(usage);
+        },
+        fail: () => {
+          fail();
+          lease.fail();
+        },
+      }),
+    },
+  );
+  try {
+    const { runId } = await instance.start({ prompt: 'hello' });
+    const events: RunEvent[] = [];
+    for await (const event of instance.events(runId)) {
+      events.push(event);
+      if (cancel && event.type === 'stream' && event.mode === 'updates') {
+        expect(event.data).toMatchObject({ step: 'tool_call', tool: 'search' });
+        await instance.cancel(runId);
+        releaseMarker.resolve();
+      }
+    }
+    if (cancel) {
+      expect(last(events)).toMatchObject({ type: 'cancelled' });
+      expect(marker).toHaveBeenCalledOnce();
+      expect(worker.received.some((message) => message.kind === 'reply')).toBe(false);
+    } else {
+      expect(last(events)).toMatchObject({ type: 'error', error: { code } });
+    }
+    expect(chats()).toHaveLength(1);
+    const attributes = chats()[0]?.attributes;
+    expect(attributes).toMatchObject({ 'galaxie.step.status': cancel ? 'cancelled' : 'error' });
+    expect(attributes).toHaveProperty(['gen_ai.input.messages']);
+    expect(attributes).not.toHaveProperty(['gen_ai.output.messages']);
+    expect(fail).toHaveBeenCalledOnce();
+    expect(end).not.toHaveBeenCalled();
+  } finally {
+    releaseMarker.resolve();
+    marker?.mockRestore();
+    await runtime.dispose();
+  }
+});
 
 test('projects checked Go model text and omits each over-budget attribute whole', async () => {
   const long = '😀\\"'.repeat(100);

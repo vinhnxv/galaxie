@@ -271,19 +271,23 @@ offers no text, even if the earlier Worker was lost. A paused fresh run stays
 eligible when the same prepared executor replaces the Worker and resumes from
 the checkpoint store.
 
-A checkpoint `get` or `list` that finds stored history during the start segment
-stops further text capture, including output from any model call still in flight.
+In the Pyodide adapter, a checkpoint `get` or `list` that finds stored history
+during the start segment stops further text capture, including output from any
+model call still in flight.
 This includes a LangGraph Python run that reads back its own stored subgraph
 state during that segment. The readback was observed in native LangGraph Python.
 The Pyodide Worker was outside that measurement. Checkpoint reads for a pause or
 resume can be part of the same fresh run. Model metadata and usage remain
 available. LangGraph.js and ADK JavaScript keep their existing text behavior.
 
-Pyodide tracks eligibility by run and session. It cannot detect content that
-agent code carries across sessions in a Python module global or a cross-thread
-store. If the agent passes that content into a later fresh run's model request,
-the request text would be recorded under that run's labels when the trace
-destination and byte limit admit it. This case was not reproduced.
+Eligibility is tracked by run and session. Neither adapter can detect content
+that agent code keeps outside the request, such as a Python module global, a
+cross-thread store or a Go package variable. Pyodide offers no text on a used
+session, so there this concerns content carried across sessions. ADK Go offers
+text for each new prompt on a used session, so there it also concerns content
+from an earlier run on the same session. If the agent passes that content into
+a later eligible request, it is recorded under that run's labels when the trace
+destination and byte limit admit it. No span test covers this case.
 
 These opted-in messages and arguments are verbatim: agent code can put tool
 results, URLs or error text inside them. They are not redacted. galaxie adds no
@@ -659,7 +663,8 @@ before enabling it. Never use these tools to track users, and do not put user id
   `/variants`, [gaps.json](../../spikes/llmops-trace-sinks/results/gaps.json), `mlflow-root-io`.
 - The historical Pyodide and ADK Go in-memory measurements contained root and
   capability spans only. Current in-memory tests cover brokered model spans
-  with the LangGraph Python driver and ADK Go. ADK Python, DSPy and Pydantic AI
+  for LangGraph Python through a scripted Worker and for ADK Go through a
+  scripted Worker and the reference WASM. ADK Python, DSPy and Pydantic AI
   share the instrumented path and have no dedicated span tests. Python node and
   Go agent-step spans remain follow-ups. Backend classification and usage
   readback of the brokered spans are unmeasured. Historical evidence:

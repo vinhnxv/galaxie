@@ -49,13 +49,14 @@ fakes only; no real provider limit behavior is measured. See
 
 The host records one `chat` span per dispatched model call through the path
 shared by LangGraph Python, ADK Python, DSPy and Pydantic AI. The segment root
-parents the span, and LangGraph Python has in-memory span tests. Model text
+parents the span, and in-memory span tests exercise the LangGraph Python host
+path through a scripted Worker. Model text
 requires this prepared executor to have seen the run start on a fresh session.
 New starts on used sessions offer no text, including after Worker loss.
 A resume stays eligible when the same executor replaces the Worker and reads
 the pause from the checkpoint store, provided no newer run has started on that
-session. A checkpoint read that finds stored history during the start segment
-stops further text capture for the run.
+session. In the Pyodide adapter, a checkpoint read that finds stored history
+during the start segment stops further text capture for the run.
 Eligibility is keyed by run and session. The executor cannot detect content
 that agent code carries across sessions in a Python module global or
 cross-thread store. If that content becomes model input in a later fresh run,

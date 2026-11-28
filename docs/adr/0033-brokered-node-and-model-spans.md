@@ -96,13 +96,15 @@ data label or exporter dependency.
   it is still the latest run started on that session. A pause restored on a new
   executor, such as after a reload, offers no text. A new ADK Go prompt starts
   without replaying earlier conversation messages, even when given a stored
-  record. Pyodide additionally requires a fresh session. A new start on a
+  record. ADK Go does not detect content that agent code keeps in Go state and
+  renders into a later prompt's model request, including on the same session.
+  Pyodide additionally requires a fresh session. A new start on a
   used session offers no text, including after Worker loss. A paused fresh run
   stays eligible when the same prepared executor replaces the Worker and resumes
-  from the checkpoint store. Stored history found by a checkpoint read during
-  the start segment stops further writes for the run, including output from an
-  in-flight call. Reads for a pause or resume of the same run can include that
-  run's own history.
+  from the checkpoint store. In the Pyodide adapter, stored history found by a
+  checkpoint read during the start segment stops further writes for the run,
+  including output from an in-flight call. Reads for a pause or resume of the
+  same run can include that run's own history.
 
 The capability broker still emits capability spans. Backend classification and
 any mapping to vendor fields stay with the host collector.
