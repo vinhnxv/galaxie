@@ -260,13 +260,19 @@ encoded model text attribute to the smaller of 16 KiB and `payloadBytes` in
 UTF-8 after JSON escaping and omits an oversized attribute whole.
 
 Pyodide offers model text across the segments of a run only when this prepared
-executor saw it start on a fresh session. A used or lost session, a resume after
-reload, or a newer start on the same session makes the run ineligible. A
-checkpoint `get` or `list` that finds stored history during the start segment
-stops further text capture, including output if the model call is still in
-flight. Checkpoint reads for a pause or resume can be part of the same fresh
-run. Model metadata and usage remain available. LangGraph.js and ADK JavaScript
-keep their existing text behavior.
+executor saw it start on a fresh session. A new start on an already used session
+offers no text, even if the earlier Worker was lost. A resume offers no text if
+the executor never saw that run start or if a newer run has started on the same
+session. A paused fresh run stays eligible when the same prepared executor
+replaces the Worker and resumes from the checkpoint store.
+
+A checkpoint `get` or `list` that finds stored history during the start segment
+stops further text capture, including output from any model call still in flight.
+This includes a LangGraph Python run that reads back its own stored subgraph
+state during that segment. The readback was observed in native LangGraph Python.
+The Pyodide Worker was outside that measurement. Checkpoint reads for a pause or
+resume can be part of the same fresh run. Model metadata and usage remain
+available. LangGraph.js and ADK JavaScript keep their existing text behavior.
 
 These opted-in messages and arguments are verbatim: agent code can put tool
 results, URLs or error text inside them. They are not redacted. galaxie adds no

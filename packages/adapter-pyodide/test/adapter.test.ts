@@ -587,6 +587,56 @@ test.each([
   },
 );
 
+test('settles a failed model call before the agent continues and succeeds', async () => {
+  vi.stubGlobal('fetch', async () => new Response('def create_agent(): pass'));
+  const workers: FixtureWorker[] = [];
+  const provider = model();
+  vi.mocked(provider.invoke).mockRejectedValueOnce(new Error('provider failure'));
+  const prepared = await setup(workers).prepare(
+    descriptor,
+    { chatModels: { model: provider } },
+    preparation,
+  );
+  const worker = workers[0];
+  if (worker === undefined) throw new Error('Missing fixture Worker.');
+  const { request: run, lease } = request();
+  const end = vi.fn();
+  const start = vi.fn(() => ({ end }));
+  const failed = Promise.withResolvers<{ segment: BridgeMessage; code: string }>();
+  modelRoundTrip(worker);
+  const handle = worker.handle;
+  let segment: BridgeMessage | undefined;
+  worker.handle = (message) => {
+    if (message.kind === 'request' && message.op === 'run') segment = message;
+    if (message.kind === 'response' && message.op === 'model' && !message.ok && segment) {
+      failed.resolve({ segment, code: message.error.code });
+      return;
+    }
+    handle?.(message);
+  };
+  try {
+    const events = collect(prepared.run({ ...run, trace: { recordsText: true, start } }));
+    const reply = await failed.promise;
+    expect(reply.code).toBe('unavailable');
+    // The agent has the failure but has yet to send its final result.
+    expect(start).toHaveBeenCalledOnce();
+    expect(end).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        status: 'error',
+        errorType: 'GalaxieError',
+      }),
+    );
+    expect(lease.fail).toHaveBeenCalledOnce();
+    expect(lease.end).not.toHaveBeenCalled();
+    worker.emit(success(reply.segment, { output: 'recovered' }, 'result'));
+    expect(await events).toEqual([{ type: 'output', output: 'recovered' }]);
+    expect(end).toHaveBeenCalledOnce();
+    expect(lease.fail).toHaveBeenCalledOnce();
+  } finally {
+    await prepared.dispose();
+  }
+});
+
 test.each(['missing provider', 'no tool binding', 'no reservation', 'settlement budget'] as const)(
   'traces dispatches only and preserves successful usage through %s',
   async (problem) => {
@@ -872,6 +922,7 @@ async function submitPause(
   instance: Awaited<ReturnType<typeof traceHarness>>['instance'],
   runId: RunRequest['runId'],
   payload: string | boolean,
+  beforeDispatch?: () => void,
 ): Promise<void> {
   let interaction: Extract<RunEvent, { type: 'interaction' }>['interaction'] | undefined;
   for await (const event of instance.events(runId)) {
@@ -881,6 +932,7 @@ async function submitPause(
     }
   }
   if (interaction === undefined) throw new Error('The fixture did not pause.');
+  beforeDispatch?.();
   expect(
     await instance.dispatch({
       ...interaction,
@@ -922,6 +974,7 @@ function readTraceCheckpoint(
 
 test.each([
   ['get', true],
+  ['get', false],
   ['list', true],
   ['list', false],
 ] as const)(
@@ -929,7 +982,8 @@ test.each([
   async (op, found) => {
     const request = vi.fn(async (value: unknown) => {
       const tuple = traceCheckpoint(value);
-      return op === 'get' ? tuple : found ? [tuple] : [];
+      if (op === 'get') return found ? tuple : null;
+      return found ? [tuple] : [];
     });
     const { worker, run, chats, dispose } = await traceHarness({
       checkpoints: { request },
@@ -956,7 +1010,15 @@ test.each([
       expect(request).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ op }));
       expect(chats()).toHaveLength(1);
       if (found) expectNoModelText(chats()[0]?.attributes);
-      else expect(chats()[0]?.attributes).toHaveProperty(['gen_ai.input.messages']);
+      else
+        expect(chats()[0]?.attributes).toMatchObject({
+          'gen_ai.input.messages': JSON.stringify([
+            { role: 'user', parts: [{ type: 'text', content: 'capital' }] },
+          ]),
+          'gen_ai.output.messages': JSON.stringify([
+            { role: 'assistant', parts: [{ type: 'text', content: 'checked reply' }] },
+          ]),
+        });
       expect(chats()[0]?.attributes['gen_ai.usage.input_tokens']).toBe(3);
     } finally {
       await dispose();
@@ -964,17 +1026,15 @@ test.each([
   },
 );
 
-test.each(['fresh', 'stored history before pause'] as const)(
+test.each(['fresh', 'fresh after Worker replacement', 'stored history before pause'] as const)(
   'uses the run eligibility across a pause with %s',
   async (source) => {
     const checkpoint = vi.fn(async (value: unknown) => traceCheckpoint(value));
-    const { worker, instance, chats, dispose } = await traceHarness({
-      checkpoints: { request: checkpoint },
-      runtime: traceText,
-    });
-    const storedHistory = source !== 'fresh';
-    try {
+    const storedHistory = source === 'stored history before pause';
+    const replaceWorker = source === 'fresh after Worker replacement';
+    const configure = (worker: FixtureWorker, index: number): void => {
       pausingModelRoundTrip(worker);
+      if (index > 0) worker.pendingData = tracePending();
       const handle = worker.handle;
       worker.pendingAutomatically = false;
       let awaitingCheckpoint: Extract<BridgeMessage, { kind: 'request' }> | undefined;
@@ -1004,8 +1064,26 @@ test.each(['fresh', 'stored history before pause'] as const)(
         }
         handle?.(message);
       };
+    };
+    const { worker, workers, instance, chats, dispose } = await traceHarness({
+      checkpoints: { request: checkpoint },
+      runtime: traceText,
+      onWorker: configure,
+    });
+    try {
       const { runId } = await instance.start({ question: 'capital' });
-      await submitPause(instance, runId, true);
+      await submitPause(instance, runId, true, () => {
+        if (replaceWorker) for (const listener of worker.errors) listener();
+      });
+      expect(workers).toHaveLength(replaceWorker ? 2 : 1);
+      if (replaceWorker) {
+        expect(worker.terminated).toBe(true);
+        expect(workers[1]?.sent).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ kind: 'response', op: 'checkpoint', ok: true }),
+          ]),
+        );
+      }
       expect(instance.getSnapshot().run?.labels).toEqual(['public']);
       expect(checkpoint.mock.calls.length).toBeGreaterThanOrEqual(3);
       expect(chats()).toHaveLength(storedHistory ? 1 : 2);
@@ -1056,6 +1134,7 @@ test.each(['immediately', 'after a failed reboot'] as const)(
 test.each([
   'on an executor that did not see the start',
   'after a newer start on the same session',
+  'under a different run ID on an eligible session',
 ] as const)('withholds model text on resume %s with a text-enabled recorder', async (prior) => {
   vi.stubGlobal('fetch', async () => new Response('def create_agent(): pass'));
   const workers: FixtureWorker[] = [];
@@ -1071,40 +1150,37 @@ test.each([
   const start = vi.fn(() => ({ end }));
   const trace = { recordsText: true, start };
   const newerStart = prior === 'after a newer start on the same session';
+  const differentRun = prior === 'under a different run ID on an eligible session';
   try {
-    if (newerStart) {
+    if (newerStart || differentRun) {
       pausingModelRoundTrip(worker);
       expect((await collect(prepared.run({ ...run, trace }))).at(-1)).toMatchObject({
         type: 'interaction',
       });
-      modelRoundTrip(worker);
+      expect(start).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({ input: expect.any(Array) }),
+      );
+    } else worker.pendingData = tracePending();
+    modelRoundTrip(worker);
+    if (newerStart) {
       expect(
         (await collect(prepared.run({ ...run, trace, runId: 'newer' as RunRequest['runId'] }))).at(
           -1,
         ),
       ).toMatchObject({ type: 'output' });
       expect(start).toHaveBeenNthCalledWith(
-        1,
-        expect.objectContaining({ input: expect.any(Array) }),
-      );
-      expect(start).toHaveBeenNthCalledWith(
         2,
         expect.not.objectContaining({ input: expect.anything() }),
       );
-    } else {
-      worker.pendingData = tracePending();
-      modelRoundTrip(worker);
     }
-    const resume = {
-      type: 'resume',
-      interactionId: 'pending-id',
-      action: 'submit',
-      payload: true,
-    } as RunRequest['command'];
-    expect((await collect(prepared.run({ ...run, trace, command: resume }))).at(-1)).toMatchObject({
+    const runId = differentRun ? ('different' as RunRequest['runId']) : run.runId;
+    expect(
+      (await collect(prepared.run({ ...run, runId, trace, command: traceResume }))).at(-1),
+    ).toMatchObject({
       type: 'output',
     });
-    expect(start).toHaveBeenCalledTimes(newerStart ? 3 : 1);
+    expect(start).toHaveBeenCalledTimes(newerStart ? 3 : differentRun ? 2 : 1);
     expect(start).toHaveBeenLastCalledWith(
       expect.not.objectContaining({ input: expect.anything() }),
     );
@@ -1115,6 +1191,74 @@ test.each([
     await prepared.dispose();
   }
 });
+
+const traceResume = {
+  type: 'resume',
+  interactionId: 'pending-id',
+  action: 'submit',
+  payload: true,
+} as RunRequest['command'];
+
+test.each(['pending read', 'unseen resume'] as const)(
+  'remembers session history after a %s and withholds text on the next start',
+  async (source) => {
+    vi.stubGlobal('fetch', async () => new Response('def create_agent(): pass'));
+    const workers: FixtureWorker[] = [];
+    const checkpoint = vi.fn(async (value: unknown) => traceCheckpoint(value));
+    const prepared = await setup(workers).prepare(
+      descriptor,
+      { chatModels: { model: model() }, checkpoints: { request: checkpoint } },
+      preparation,
+    );
+    const worker = workers[0];
+    if (worker === undefined) throw new Error('Missing fixture Worker.');
+    const { request: run } = request();
+    const end = vi.fn();
+    const start = vi.fn(() => ({ end }));
+    const trace = { recordsText: true, start };
+    try {
+      if (source === 'pending read') {
+        worker.pendingAutomatically = false;
+        let pending: Extract<BridgeMessage, { kind: 'request' }> | undefined;
+        worker.handle = (message) => {
+          if (message.kind === 'request' && message.op === 'pending') {
+            pending = message;
+            readTraceCheckpoint(worker, message, 'get');
+          } else if (message.kind === 'response' && message.op === 'checkpoint' && pending) {
+            expect(message.ok).toBe(true);
+            worker.emit(success(pending, tracePending()));
+          }
+        };
+        await expect(prepared.pending(run.sessionId)).resolves.toMatchObject({
+          interactionId: 'pending-id',
+        });
+        expect(start).not.toHaveBeenCalled();
+      } else {
+        worker.pendingData = tracePending();
+        modelRoundTrip(worker);
+        expect(await collect(prepared.run({ ...run, trace, command: traceResume }))).toMatchObject([
+          { type: 'output' },
+        ]);
+        expect(start).toHaveBeenCalledOnce();
+      }
+      modelRoundTrip(worker);
+      const runId = 'following-start' as RunRequest['runId'];
+      expect(await collect(prepared.run({ ...run, runId, trace }))).toMatchObject([
+        { type: 'output' },
+      ]);
+      expect(start).toHaveBeenCalledTimes(source === 'pending read' ? 1 : 2);
+      expect(checkpoint).toHaveBeenCalledTimes(source === 'pending read' ? 1 : 0);
+      expect(start).toHaveBeenLastCalledWith(
+        expect.not.objectContaining({ input: expect.anything() }),
+      );
+      expect(end).toHaveBeenLastCalledWith(
+        expect.not.objectContaining({ output: expect.anything() }),
+      );
+    } finally {
+      await prepared.dispose();
+    }
+  },
+);
 
 test('keeps model input and omits output when stored history is found during the call', async () => {
   const provider = model();

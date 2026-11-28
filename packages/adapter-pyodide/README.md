@@ -51,8 +51,11 @@ The host records one `chat` span per dispatched model call through the path
 shared by LangGraph Python, ADK Python, DSPy and Pydantic AI. The segment root
 parents the span, and LangGraph Python has in-memory span tests. Model text
 requires this prepared executor to have seen the run start on a fresh session.
-That decision covers every segment, including resumes. An earlier checkpoint
-found during the start segment stops further text capture for the run.
+New starts on used sessions offer no text, including after Worker loss.
+A resume stays eligible when the same executor replaces the Worker and reads
+the pause from the checkpoint store, provided no newer run has started on that
+session. A checkpoint read that finds stored history during the start segment
+stops further text capture for the run.
 See [development tracing](../../docs/guides/tracing.md#default-filter-and-development-text).
 
 `galaxie.bridge/v2` accepts JSON strings up to 1,048,576 UTF-8 bytes. It carries boot,

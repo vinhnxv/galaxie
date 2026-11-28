@@ -207,12 +207,14 @@ export interface RunCaseOptions
   extends Pick<RuntimeOptions, 'tracerProvider' | 'developmentTraceText'> {
   readonly usage?: readonly UsageMetadata[];
   readonly inputLabel?: DataLabel;
+  readonly reloadOnPause?: boolean;
 }
 
 /**
  * Runs the case. With `durable`, every pause ends the runtime and its Worker, reopens the storage
  * and restores the session in a new runtime with a new Worker before the answer is dispatched, so
- * the conversation travels only through the stored record.
+ * the conversation travels only through the stored record. `reloadOnPause: false` exercises
+ * the same checkpoint store without replacing the runtime.
  */
 export async function runCase(
   name: string,
@@ -224,7 +226,7 @@ export async function runCase(
 ): Promise<Observed> {
   const frames: Array<{ op: string; payload: unknown }> = [];
   let coldStartMs: number | undefined;
-  const { usage, inputLabel, ...tracing } = options;
+  const { usage, inputLabel, reloadOnPause = true, ...tracing } = options;
   const model = new ScriptedChatModel(script.replies, usage);
   const caseDefinition =
     inputLabel === undefined
@@ -326,7 +328,7 @@ export async function runCase(
           if (!seen.has(interactionId)) {
             seen.add(interactionId);
             pauses.push(request);
-            if (durable !== undefined && !reload) {
+            if (durable !== undefined && reloadOnPause && !reload) {
               reload = true;
               break;
             }

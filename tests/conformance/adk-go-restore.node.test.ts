@@ -12,11 +12,13 @@ import { z } from 'zod';
 import {
   comparable,
   type Durability,
+  type RunCaseOptions,
   runCase,
   ScriptedChatModel,
 } from '../../examples/rag-browser/test/support/adk-go-ref/run.js';
 import { createGoAdapter } from '../../packages/adapter-go/src/index.js';
 import { decodeStored, encodeStored } from '../../packages/adapter-go/src/persist.js';
+import { createSpanRecorder } from '../../packages/core/test/span-tree.js';
 import { MemoryRecoveryStore } from '../../packages/core/test/support/memory-recovery-store.js';
 import {
   buildReference,
@@ -65,10 +67,15 @@ function storage(onReopen?: (bytes: MemoryByteCheckpoints, opened: number) => Pr
   };
 }
 
-function run(name: string, script: Script, durable: Durability): ReturnType<typeof runCase> {
+function run(
+  name: string,
+  script: Script,
+  durable?: Durability,
+  options?: RunCaseOptions,
+): ReturnType<typeof runCase> {
   if (!host) throw new Error('The host did not start.');
   const nodeHost = host;
-  return runCase(name, script, nodeHost.wasm, () => nodeHost.createWorker(), durable);
+  return runCase(name, script, nodeHost.wasm, () => nodeHost.createWorker(), durable, options);
 }
 
 test.skipIf(!goAvailable).each(pausing)(
@@ -83,6 +90,60 @@ test.skipIf(!goAvailable).each(pausing)(
     expect(observed.streams).toEqual(script.streams ?? []);
     // One open for the first life plus one per pause: no run kept a Worker across a reload.
     expect(opened()).toBe(1 + observed.pauses.length);
+  },
+  120000,
+);
+
+test.skipIf(!goAvailable).each(['in memory', 'from checkpoints', 'after reload'] as const)(
+  'Go model text follows live labels when a paused conversation resumes %s',
+  async (continuation) => {
+    const name = 'confirm-approve';
+    const { exporter, provider: tracerProvider } = createSpanRecorder();
+    const { durable, opened } = storage();
+    const stored = continuation !== 'in memory';
+    const expectedInput = JSON.stringify([
+      {
+        role: 'system',
+        parts: [
+          {
+            type: 'text',
+            content: 'Answer briefly.\n\nYou are an agent. Your internal name is "agent".',
+          },
+        ],
+      },
+      { role: 'user', parts: [{ type: 'text', content: 'Double 21.' }] },
+    ]);
+    try {
+      const observed = await run(name, scripts[name] as Script, stored ? durable : undefined, {
+        tracerProvider,
+        inputLabel: 'public',
+        developmentTraceText: { destination: 'user-device' },
+        reloadOnPause: continuation === 'after reload',
+      });
+      expect(comparable(observed)).toEqual(await readGolden(name));
+      expect(opened()).toBe(continuation === 'after reload' ? 2 : stored ? 1 : 0);
+      const chats = exporter
+        .getFinishedSpans()
+        .filter((span) => span.attributes['gen_ai.operation.name'] === 'chat');
+      expect(chats).toHaveLength(2);
+      expect(chats[0]?.attributes['gen_ai.input.messages']).toBe(expectedInput);
+      expect(chats[0]?.attributes).not.toHaveProperty(['gen_ai.output.messages']);
+      const continued = chats[1]?.attributes;
+      expect(continued?.['galaxie.step.status']).toBe('ok');
+      if (stored) {
+        expect(continued).not.toHaveProperty(['gen_ai.input.messages']);
+        expect(continued).not.toHaveProperty(['gen_ai.output.messages']);
+      } else {
+        expect(continued?.['gen_ai.input.messages']).toBe(expectedInput);
+        expect(continued?.['gen_ai.output.messages']).toBe(
+          JSON.stringify([
+            { role: 'assistant', parts: [{ type: 'text', content: 'The result is 42.' }] },
+          ]),
+        );
+      }
+    } finally {
+      await tracerProvider.shutdown();
+    }
   },
   120000,
 );
