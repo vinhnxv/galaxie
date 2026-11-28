@@ -4,6 +4,7 @@
 import type {
   ExecutorEvent,
   InteractionId,
+  PendingInteraction,
   RunCommand,
   RunRequest,
   SessionId,
@@ -26,7 +27,7 @@ import {
 } from '../../../packages/adapter-langgraph/src/interaction.js';
 
 export const modes = ['sync', 'async', 'exit'] as const;
-export const session = 'replay-request-digest' as SessionId;
+const session = 'replay-request-digest' as SessionId;
 export const answer = { action: 'submit', payload: { choice: 'yes' } } as const;
 
 export type Mode = (typeof modes)[number];
@@ -44,7 +45,37 @@ export interface Candidate {
   instrument(graph: LangGraphGraph): LangGraphGraph;
 }
 
-export function question(id: string) {
+interface ScriptedQuestion {
+  surfaceId: string;
+  viewRevision: string;
+  component: string;
+  props: { id: string; choices: string[] };
+}
+
+interface ScriptedSurface {
+  format: 'galaxie.surface/1';
+  region: string;
+  a2uiSurfaceId: string;
+  catalogId: string;
+  revision: number;
+  specVersion: string;
+  specRevision: string;
+  status: 'live';
+  components: {
+    root: { id: string; component: string; children: string[] };
+    child: { id: string; component: string; text: string };
+  };
+  dataModel: { amount: number };
+}
+
+interface ReplayFixture {
+  saver: MemorySaver;
+  start(): Promise<ExecutorEvent[]>;
+  pending(register?: (value: unknown) => void): Promise<PendingInteraction | undefined>;
+  resume(interactionId: InteractionId, submission?: Submission): Promise<ExecutorEvent[]>;
+}
+
+export function question(id: string): ScriptedQuestion {
   return {
     surfaceId: 'main',
     viewRevision: 'v1',
@@ -53,7 +84,7 @@ export function question(id: string) {
   };
 }
 
-export function surfaceRecord() {
+export function surfaceRecord(): ScriptedSurface {
   return {
     format: 'galaxie.surface/1',
     region: 'main',
@@ -71,13 +102,13 @@ export function surfaceRecord() {
   };
 }
 
-export async function collect(source: AsyncIterable<ExecutorEvent>): Promise<ExecutorEvent[]> {
+async function collect(source: AsyncIterable<ExecutorEvent>): Promise<ExecutorEvent[]> {
   const events: ExecutorEvent[] = [];
   for await (const event of source) events.push(event);
   return events;
 }
 
-export function runRequest(command: RunCommand, registerRestoredData = (_value: unknown) => {}) {
+function runRequest(command: RunCommand): RunRequest {
   return {
     command,
     sessionId: session,
@@ -91,8 +122,8 @@ export function runRequest(command: RunCommand, registerRestoredData = (_value: 
         throw new Error('Unexpected model call.');
       },
     },
-    registerRestoredData,
-  } satisfies RunRequest;
+    registerRestoredData: () => {},
+  };
 }
 
 export function graphFor(
@@ -127,7 +158,7 @@ export async function fixture(
   build: BuildNode,
   saver = new MemorySaver(),
   candidate?: Candidate,
-) {
+): Promise<ReplayFixture> {
   const graph = graphFor(mode, saver, build, candidate);
   const executor = await createLangGraphAdapter().prepare(
     () => candidate?.instrument(graph) ?? graph,
@@ -135,8 +166,6 @@ export async function fixture(
     { signal: new AbortController().signal },
   );
   return {
-    executor,
-    graph,
     saver,
     start: () => collect(executor.run(runRequest({ type: 'start', input: {} }))),
     pending: (register?: (value: unknown) => void) =>

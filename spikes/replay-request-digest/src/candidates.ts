@@ -20,7 +20,7 @@ export function canonicalJson(value: unknown): string {
   });
 }
 
-export function unsupported(): GalaxieError {
+function unsupported(): GalaxieError {
   return new GalaxieError('unsupported', toErrorInfo('unsupported').message);
 }
 

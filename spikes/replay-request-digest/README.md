@@ -1,6 +1,6 @@
 # LangGraph request binding spike
 
-**Outcome: alternative.** A graph author can check a question ID echoed in the answer before using that answer. Neither tested adapter mechanism met the shipping criteria. No replay binding ships in the adapter.
+The spike records **alternative**. A graph author can check a question ID echoed in the answer before using that answer. Neither tested adapter mechanism met the shipping criteria. No replay binding ships in the adapter.
 
 ## Reproduce
 
