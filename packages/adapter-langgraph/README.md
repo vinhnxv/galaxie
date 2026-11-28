@@ -317,7 +317,12 @@ and existing four-field checkpoints are unchanged.
 
 Several requests in one task are supported only when all of these conditions hold:
 
-- One top-level node with no effective `retryPolicy` calls
+- Add one top-level node with default node options. Use `compile({ checkpointer })`
+  with `checkpointer` as the only compile option. The recovery conformance cases
+  and baseline replay spike set `sync`, `async` or `exit` separately with
+  `.withConfig({ durability })`.
+  Use no node options such as `retryPolicy`, `cachePolicy` or `errorHandler`, no
+  `setNodeDefaults`, and no compiled-graph retry or cache settings. The node calls
   `requestInteraction(request, config)` with strict, ID-bearing four-field requests.
 - It calls them one after another, in the same order and with the same question
   content on every execution of the task, including replay after reload.
@@ -377,15 +382,21 @@ and `ToolNode` probes, changing completion order on replay moved an approval to 
 unshown question. The stable-order controls kept both answers with their displayed
 questions. Parallel runnables were unmeasured separately.
 
+Keep asking nodes uncached, even for a single question. In [D13](../../spikes/replay-request-digest/README.md#probe-results),
+an `InMemoryCache` shared across sessions reused earlier answers for the same node
+input. With either a node `cachePolicy` or one inherited from `setNodeDefaults`,
+the second session executed no asking node and published no question. The no-cache
+control asked again and stored the second session's answers.
+
 ### Keep retries out of asking tasks
 
 Question calls must not be invoked again within one task outside LangGraph's
 normal checkpoint replay on resume. Do not wrap an asking node or a question call
-in `Runnable.withRetry()` or a try/catch retry loop, even for a single question.
-Deterministic questions are insufficient. Ask at most one question in a node with
-a `retryPolicy`, whether set on the node, inherited from `setNodeDefaults` or set
-on the compiled graph itself. Put work that needs retries in a separate node
-after the asking node.
+in `Runnable.withRetry()` or a try/catch retry loop, even for a single question or
+when a catch rethrows the pause. Deterministic questions are insufficient. Outside
+the several-requests shape, ask at most one question in a node with a `retryPolicy`,
+whether set on the node, inherited from `setNodeDefaults` or set on the compiled
+graph itself. Put work that needs retries in a separate node after the asking node.
 
 In the [shipped-adapter probes](../../spikes/replay-request-digest/README.md#probe-results)
 under `sync`, `async` and `exit`, a node policy or a try/catch retry continued the

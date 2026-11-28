@@ -946,7 +946,7 @@ pnpm exec vitest run --project 'browser (chromium)' tests/conformance/idless.tes
 
 ## Several requests in one node
 
-This coverage uses the [supported sequential, deterministic shape](../../packages/adapter-langgraph/README.md#several-requests-in-one-node)
+This coverage uses the [supported sequential, deterministic shape with default node options and `compile({ checkpointer })`](../../packages/adapter-langgraph/README.md#several-requests-in-one-node)
 in top-level nodes. The [replay spike](../../spikes/replay-request-digest/README.md#probe-results)
 records retry, concurrent asking and swallowed-pause counterexamples.
 

@@ -78,7 +78,7 @@ The implementation follow-up must add Node and Chromium conformance cases with n
 ### Shipped implementation evidence (2026-11-14)
 
 The adapter now implements the measured top-level four-field repeated-request
-mapping for the [supported sequential shape](../../packages/adapter-langgraph/README.md#several-requests-in-one-node).
+mapping for the [supported sequential shape with default node options and `compile({ checkpointer })`](../../packages/adapter-langgraph/README.md#several-requests-in-one-node).
 It required no core contract change.
 The earlier "implementation pending" statements describe the state at acceptance.
 The [conformance evidence](../../tests/conformance/README.md#several-requests-in-one-node)
@@ -109,11 +109,15 @@ later question under the first ID after refusing the first replayed answer.
 Dispatch returned `duplicate`. A plain error at the same point also reproduced
 the [wrong-ID restore](../../packages/adapter-langgraph/README.md#restoring-after-an-error).
 
-Several requests are supported only in the [sequential, deterministic shape](../../packages/adapter-langgraph/README.md#several-requests-in-one-node).
+Several requests are supported only in the [sequential, deterministic shape with default node options and `compile({ checkpointer })`](../../packages/adapter-langgraph/README.md#several-requests-in-one-node).
 In-task retries, swallowed pauses and concurrent asks can apply answers to
 unshown questions. An effective `retryPolicy` allows at most one question and
 can still re-interrupt with `unsupported` after an error following the replayed
 answer. Put retried work in a later node.
+Never re-invoke a question call within a task, including through `withRetry()` or
+a try/catch retry loop, even for a single question and even if the catch rethrows
+the pause. A retry can drop a new reject and apply an old approval.
+See [retry limits](../../packages/adapter-langgraph/README.md#keep-retries-out-of-asking-tasks).
 
 The [author-side check](../../packages/adapter-langgraph/README.md#replay-binding-and-the-author-side-check)
 refuses a changed question ID before use at participating calls. Changed content

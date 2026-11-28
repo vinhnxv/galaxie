@@ -144,6 +144,23 @@
     "fallbackTakenAfterPlainError": "unmeasured",
     "nodeErrorHandler": "unmeasured"
   },
+  "cachedAskingNode": {
+    "modes": ["sync", "async", "exit"],
+    "questionCounts": [1, 2],
+    "policySources": ["node", "setNodeDefaults"],
+    "secondSessionWithSharedCache": {
+      "status": "succeeded",
+      "askingBodyExecutions": 0,
+      "publishedQuestion": false,
+      "acceptedSubmissions": 0,
+      "storedAnswers": "first session approvals"
+    },
+    "secondSessionWithoutCache": {
+      "status": "succeeded",
+      "publishedQuestion": true,
+      "storedAnswers": "second session rejects"
+    }
+  },
   "singleQuestionAuthorRefusal": {
     "modes": ["sync", "async", "exit"],
     "freshRestoreAttempts": 3,

@@ -55,7 +55,7 @@ Recorded on 2026-11-10, Node.js 24.15.0 and pnpm 11.21.0. Native and LangGraph/c
 At the time of this spike, **supported meant design proven, implementation pending**,
 and both shapes were unsupported in the shipped adapter. The subsequent
 implementation ships the Accepted ADR-0030 design for the
-[sequential, deterministic shape](../../packages/adapter-langgraph/README.md#several-requests-in-one-node),
+[sequential, deterministic shape with default node options and `compile({ checkpointer })`](../../packages/adapter-langgraph/README.md#several-requests-in-one-node),
 with independent Node and Chromium conformance and reload evidence.
 Parallel interrupts remain refused. This spike itself adds no
 conformance case, golden or compatibility-matrix entry.

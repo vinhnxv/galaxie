@@ -16,6 +16,7 @@ import {
   type LangGraphRunnableConfig,
   MemorySaver,
 } from '@langchain/langgraph/web';
+import { InMemoryCache } from '@langchain/langgraph-checkpoint';
 import { afterEach, expect, test, vi } from 'vitest';
 import { z } from 'zod';
 import { createLangGraphAdapter } from '../../../packages/adapter-langgraph/src/adapter.js';
@@ -23,6 +24,7 @@ import type { LangGraphHost } from '../../../packages/adapter-langgraph/src/host
 import { MemoryRecoveryStore } from '../../../packages/core/test/support/memory-recovery-store.js';
 import { adapterCandidate, authoredAnswer, canonicalJson } from '../src/candidates.js';
 import {
+  type AskingCache,
   type AskSites,
   answer,
   type BuildNode,
@@ -58,6 +60,7 @@ async function setup(
   build: (ask: AskSites, host: LangGraphHost) => ReturnType<BuildNode>,
   previous?: { saver: MemorySaver; recovery: MemoryRecoveryStore; sessionId: SessionId },
   retry?: RetryShape,
+  cache?: AskingCache,
 ) {
   const saver = previous === undefined ? new MemorySaver() : reopenSaver(previous.saver);
   const recovery = previous?.recovery ?? new MemoryRecoveryStore();
@@ -81,7 +84,7 @@ async function setup(
   const instance = await runtime.create(definition, {
     principalScope: 'fixture',
     agent: (host: LangGraphHost) => {
-      const graph = graphFor(mode, saver, (ask) => build(ask, host), candidate, retry);
+      const graph = graphFor(mode, saver, (ask) => build(ask, host), candidate, retry, cache);
       const instrumented = candidate?.instrument(graph) ?? graph;
       const transform = instrumented.transform.bind(instrumented);
       instrumented.transform = async function* (source, config) {
@@ -710,6 +713,53 @@ test.each(modes)(
     }
   },
 );
+
+test.each(modes)('D13: cached questions are skipped across sessions (%s)', async (mode) => {
+  for (const source of ['node', 'defaults', undefined] as const) {
+    for (const count of [1, 2]) {
+      const cache = source === undefined ? undefined : { source, store: new InMemoryCache() };
+      let executions = 0;
+      const ids = ['first', 'second'].slice(0, count);
+      const build: BuildNode =
+        ({ helper }) =>
+        (config) => {
+          executions += 1;
+          return ids.map((id) => helper(question(id), config));
+        };
+      const first = await setup(mode, 'baseline', build, undefined, undefined, cache);
+      await first.instance.start({});
+      for (const id of ids) {
+        await first.status('waiting_input');
+        expect(first.getRun()?.pending?.props).toMatchObject({ id });
+        await first.dispatch(answer);
+      }
+      await first.status('succeeded');
+      expect(executions).toBe(count + 1);
+      await first.runtime.dispose();
+
+      const second = await setup(mode, 'baseline', build, undefined, undefined, cache);
+      expect(second.sessionId).not.toBe(first.sessionId);
+      await second.instance.start({});
+      const reject = { action: 'reject', payload: { choice: 'no' } };
+      if (cache === undefined) {
+        for (const id of ids) {
+          await second.status('waiting_input');
+          expect(second.getRun()?.pending?.props).toMatchObject({ id });
+          await second.dispatch(reject);
+        }
+      }
+      await second.status('succeeded');
+      expect(second.getRun()?.pending).toBeUndefined();
+      expect(executions).toBe(cache === undefined ? 2 * (count + 1) : count + 1);
+      const tuple = await second.saver.getTuple({ configurable: { thread_id: second.sessionId } });
+      const received = ids.map(() => (cache === undefined ? reject : answer));
+      expect(tuple?.checkpoint.channel_values['answers']).toEqual(received);
+      expect(await second.recovery.submissions(second.sessionId)).toHaveLength(
+        cache === undefined ? count : 0,
+      );
+    }
+  }
+});
 
 test.each(modes)(
   'D3: single committed answer retry uses null and keeps the previous answer (%s)',

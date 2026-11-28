@@ -20,6 +20,7 @@ import {
   START,
   StateGraph,
 } from '@langchain/langgraph/web';
+import type { InMemoryCache } from '@langchain/langgraph-checkpoint';
 import { createLangGraphAdapter } from '../../../packages/adapter-langgraph/src/adapter.js';
 import type { LangGraphGraph } from '../../../packages/adapter-langgraph/src/host.js';
 import {
@@ -34,6 +35,10 @@ export const answer = { action: 'submit', payload: { choice: 'yes' } } as const;
 
 export type Mode = (typeof modes)[number];
 export type RetryShape = 'node' | 'defaults' | 'compiled' | 'runnable';
+export interface AskingCache {
+  readonly source: 'node' | 'defaults';
+  readonly store: InMemoryCache;
+}
 export type Ask = (value: unknown, config: LangGraphRunnableConfig) => Submission;
 export interface AskSites {
   helper: Ask;
@@ -135,6 +140,7 @@ export function graphFor(
   build: BuildNode,
   candidate?: Candidate,
   retry?: RetryShape,
+  cache?: AskingCache,
 ): LangGraphGraph {
   const sites: AskSites = {
     helper: requestInteraction,
@@ -153,17 +159,22 @@ export function graphFor(
   };
   const builder = new StateGraph(Annotation.Root({ answers: Annotation<unknown[]> }));
   if (retry === 'defaults') builder.setNodeDefaults({ retryPolicy });
+  if (cache?.source === 'defaults') builder.setNodeDefaults({ cachePolicy: true });
   const graph = builder
     .addNode(
       'questions',
       retry === 'runnable'
         ? RunnableLambda.from(node).withRetry({ stopAfterAttempt: retryAttempts })
         : node,
-      retry === 'node' ? { retryPolicy } : undefined,
+      cache?.source === 'node'
+        ? { cachePolicy: true }
+        : retry === 'node'
+          ? { retryPolicy }
+          : undefined,
     )
     .addEdge(START, 'questions')
     .addEdge('questions', END)
-    .compile({ checkpointer: saver });
+    .compile({ checkpointer: saver, ...(cache === undefined ? {} : { cache: cache.store }) });
   if (retry === 'compiled') graph.retryPolicy = retryPolicy;
   return graph.withConfig({ durability: mode });
 }

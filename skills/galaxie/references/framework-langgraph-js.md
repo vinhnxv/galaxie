@@ -22,10 +22,15 @@ serialize interrupting branches: parallel interrupts remain refused. Use explici
 child-graph pauses, later-ordinal surfaces and repeated ID-less requests remain
 refused. See the [adapter guidance](https://github.com/vinhnxv/galaxie/blob/main/packages/adapter-langgraph/AGENTS.md).
 
-Use the [supported sequential shape](https://github.com/vinhnxv/galaxie/blob/main/packages/adapter-langgraph/README.md#several-requests-in-one-node)
+Use the [supported sequential shape with default node options and `compile({ checkpointer })`](https://github.com/vinhnxv/galaxie/blob/main/packages/adapter-langgraph/README.md#several-requests-in-one-node)
 for several requests in one top-level node. Keep retried work in a later node,
 rethrow the error in a catch when `isGraphInterrupt(error)` is true, and keep
 `withFallbacks()` off asking calls.
+
+Never re-invoke a question call within a task, including through `withRetry()` or
+a try/catch retry loop, even for a single question and even if the catch rethrows
+the pause. A retry can drop a new reject and apply an old approval.
+See [retry limits](https://github.com/vinhnxv/galaxie/blob/main/packages/adapter-langgraph/README.md#keep-retries-out-of-asking-tasks).
 
 Answers are unbound to the displayed request. On replay, a changed question at
 the same call position receives the old answer. Keep question construction deterministic.

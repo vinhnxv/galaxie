@@ -34,7 +34,7 @@ The role and provider must already be declared and bound by the host.
 - Put `host.langchain.decide` and `gateDecision` in separate nodes, storing answers in
   state: an interrupted node re-runs from its start on resume. Gate thresholds and
   interaction text are host-authored; a decision can add a question, never remove a confirmation.
-- Use the [supported sequential shape](README.md#several-requests-in-one-node) for several requests in one top-level node. A single ID-less request uses a verified root task and bare resume. See [ID-less limits](README.md#id-less-interrupts). New surface revisions use a later node and a new interrupt ID.
+- Use the [supported sequential shape with default node options and `compile({ checkpointer })`](README.md#several-requests-in-one-node) for several requests in one top-level node. A single ID-less request uses a verified root task and bare resume. See [ID-less limits](README.md#id-less-interrupts). New surface revisions use a later node and a new interrupt ID.
 - Compile graphs with `host.langchain.checkpointer()` and call tools through
   `host.capabilities.call(name, input, config)`.
 - Pass node `config` to every capability call: its full checkpoint task namespace
@@ -69,7 +69,7 @@ The role and provider must already be declared and bound by the host.
 | Parallel interrupts | **Refused** | [Spike N5](../../spikes/parallel-interrupts/README.md#native-probes) could not distinguish a completed no-write sibling from a stale interrupt. Ask before fan-out or serialize pausing branches. |
 | Static breakpoints | **Alternative** | [Gate conformance](../../tests/conformance/README.md#static-breakpoint-refusal-and-gate-replacement) covers prepare-time and runtime refusals and the explicit continue/reject gate with reload. |
 | ID-less interrupts | **Supported** for one strict root-task question | [ID-less conformance](../../tests/conformance/README.md#id-less-interrupts) exercises task-derived IDs, bare resume and reload. Use complete config instead of throwing `NodeInterrupt` or raw `GraphInterrupt`. |
-| Several requests in one node | **Supported** only for the [sequential, deterministic top-level shape](README.md#several-requests-in-one-node) | [Repeated-request conformance](../../tests/conformance/README.md#several-requests-in-one-node). |
+| Several requests in one node | **Supported** only for the [sequential, deterministic shape with default node options and `compile({ checkpointer })`](README.md#several-requests-in-one-node) | [Repeated-request conformance](../../tests/conformance/README.md#several-requests-in-one-node). |
 | LangGraph Python model-chosen tool calls | **Alternative** through checked text | Native tool-call parts and `bind_tools` remain refused. [Python tool-call measurements](../../tests/conformance/README.md#langgraph-python-tool-call-measurements) cover an author-validated text request, a direct broker call and browser reloads. |
 
 Keep questions sequential in a dedicated node. Rethrow the error in a catch when
@@ -77,6 +77,10 @@ Keep questions sequential in a dedicated node. Rethrow the error in a catch when
 Put retryable work in a later node. An effective `retryPolicy` allows at
 most one question and can still end `unsupported` if the tested post-answer
 error causes the retry to pause again. See [asking limits](README.md#several-requests-in-one-node).
+Never re-invoke a question call within a task, including through `withRetry()` or
+a try/catch retry loop, even for a single question and even if the catch rethrows
+the pause. A retry can drop a new reject and apply an old approval.
+See [retry limits](README.md#keep-retries-out-of-asking-tasks).
 
 Answers are unbound to the displayed request. On replay, a changed question at
 the same call position receives the old answer. Keep question construction deterministic.
