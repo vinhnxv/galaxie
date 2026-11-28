@@ -20,6 +20,8 @@ export type TraceStep =
   | {
       readonly kind: 'model';
       readonly input?: unknown;
+      /** Apply the development trace text byte limit to this step's input and output. */
+      readonly boundedText?: true;
       readonly provider?: string;
       readonly model?: string;
       /** Known before dispatch, including when the run closes before end callbacks (ADR-0006). */

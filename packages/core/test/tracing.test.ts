@@ -24,6 +24,7 @@ import {
   type CapabilityContext,
   type CapabilityRequests,
   createRuntime,
+  type DataLabel,
   DEFAULT_DATA_POLICY,
   type ErrorCode,
   GalaxieError,
@@ -608,6 +609,97 @@ test('trace text omits non-serializable input without throwing and defaults to n
   expect(serializeSpans(exporter.getFinishedSpans())).not.toMatch(
     /gen_ai\.(input.messages|output.messages|tool.call.arguments)|without opt-in/,
   );
+});
+
+function boundedTrace(payloadBytes: number) {
+  const exporter = new InMemorySpanExporter();
+  const provider = new TracerProvider({ spanProcessors: [new SimpleSpanProcessor({ exporter })] });
+  const labels = new Set<DataLabel>(['public']);
+  const run = startRunTrace(
+    provider.getTracer('test'),
+    ROOT_CONTEXT,
+    {
+      appId: 'test',
+      agentId: 'test',
+      agentVersion: '1',
+      instanceId: 'i',
+      sessionId: 's',
+      runId: 'r',
+      executorId: 'fake',
+      executorVersion: '1',
+    },
+    {
+      developmentTraceText: {
+        destination: 'third-party',
+        root: { unlabelledString: () => false, payloadBytes },
+      },
+      policy: DEFAULT_DATA_POLICY,
+      labels: () => labels,
+    },
+  );
+  return { run, labels, spans: () => exporter.getFinishedSpans() };
+}
+
+test.each([
+  [200, 200],
+  [20 * 1024, 16 * 1024],
+])(
+  'bounds model step text to %i configured bytes and %i effective bytes',
+  (payloadBytes, limit) => {
+    const { run, spans } = boundedTrace(payloadBytes);
+    const message = (content: string) => [{ role: 'user', parts: [{ type: 'text', content }] }];
+    const prefix = '😀\n"\\é';
+    const remaining = limit - new TextEncoder().encode(JSON.stringify(message(prefix))).byteLength;
+    const exact = message(prefix + 'x'.repeat(remaining));
+    const over = message(prefix + 'x'.repeat(remaining + 1));
+    for (const input of [exact, over]) {
+      run.recorder
+        .start({ kind: 'model', boundedText: true, input })
+        .end({ status: 'ok', output: input });
+    }
+    const legacy = message('x'.repeat(17 * 1024));
+    run.recorder.start({ kind: 'model', input: legacy }).end({ status: 'ok' });
+    run.finish('succeeded');
+    expect(spans()[0]?.attributes['gen_ai.input.messages']).toBe(JSON.stringify(exact));
+    expect(spans()[0]?.attributes['gen_ai.output.messages']).toBe(JSON.stringify(exact));
+    expect(spans()[1]?.attributes).not.toHaveProperty(['gen_ai.input.messages']);
+    expect(spans()[1]?.attributes).not.toHaveProperty(['gen_ai.output.messages']);
+    expect(spans()[2]?.attributes['gen_ai.input.messages']).toBe(JSON.stringify(legacy));
+  },
+);
+
+test('bounded model text uses live labels and ignores output after the segment closes', () => {
+  const { run, labels, spans } = boundedTrace(1024);
+  const text = [{ role: 'assistant', parts: [{ type: 'text', content: 'model text' }] }];
+  const allowed = run.recorder.start({ kind: 'model', boundedText: true, input: text });
+  labels.add('private-user');
+  allowed.end({ status: 'ok', output: text });
+  const withheld = run.recorder.start({ kind: 'model', boundedText: true, input: text });
+  run.finish('cancelled');
+  labels.delete('private-user');
+  withheld.end({ status: 'ok', output: text });
+  expect(spans()[0]?.attributes['gen_ai.input.messages']).toBe(JSON.stringify(text));
+  expect(spans()[0]?.attributes).not.toHaveProperty(['gen_ai.output.messages']);
+  expect(spans()[1]?.attributes).toMatchObject({ 'galaxie.step.status': 'cancelled' });
+  expect(spans()[1]?.attributes).not.toHaveProperty(['gen_ai.input.messages']);
+  expect(spans()[1]?.attributes).not.toHaveProperty(['gen_ai.output.messages']);
+});
+
+test('segment budget failure preserves the status and usage of a settled model step', () => {
+  const { run, spans } = boundedTrace(1024);
+  run.recorder.start({ kind: 'model', boundedText: true }).end({
+    status: 'ok',
+    usage: { inputTokens: 64, outputTokens: 12 },
+  });
+  run.recordBudget('tokens');
+  run.finish('failed');
+  expect(spans()).toHaveLength(2);
+  expect(spans()[0]?.attributes).toMatchObject({
+    'galaxie.step.status': 'ok',
+    'gen_ai.usage.input_tokens': 64,
+    'gen_ai.usage.output_tokens': 12,
+  });
+  expect(spans()[1]?.attributes['galaxie.run.status']).toBe('failed');
 });
 
 test.each(['injected', 'global', 'dropped'] as const)(
