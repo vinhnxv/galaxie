@@ -59,7 +59,34 @@ const ALLOWED = new Set([
   'gen_ai.usage.output_tokens',
 ]);
 const NOOP_HANDLE: TraceHandle = { end: () => {} };
-const MAX_ROOT_TEXT_BYTES = 16 * 1024;
+const MAX_TRACE_TEXT_BYTES = 16 * 1024;
+
+/** Count a lower bound for a JSON projection before allocating its encoded form. */
+function remainingTextBytes(value: unknown, remaining: number): number {
+  if (typeof value === 'string') return remaining - value.length - 2;
+  if (typeof value !== 'object' || value === null) return remaining - 1;
+  remaining -= 2;
+  if (Array.isArray(value)) {
+    // Even holes and nonserializable entries need a value in a JSON array.
+    if (value.length > remaining) return -1;
+    remaining -= Math.max(0, value.length - 1);
+    for (const item of value) {
+      remaining = remainingTextBytes(item, remaining);
+      if (remaining < 0) break;
+    }
+    return remaining;
+  }
+  let separator = 0;
+  for (const key in value) {
+    if (!Object.hasOwn(value, key)) continue;
+    remaining -= separator + key.length + 3;
+    if (remaining < 0) break;
+    remaining = remainingTextBytes(Reflect.get(value, key), remaining);
+    if (remaining < 0) break;
+    separator = 1;
+  }
+  return remaining;
+}
 
 function safeName(value: string): string {
   return value.length >= 1 && value.length <= 128 && !/\p{Cc}/u.test(value) ? value : '_OTHER';
@@ -159,6 +186,7 @@ interface StepRecord {
   readonly span: Span;
   readonly context: Context;
   readonly depth: number;
+  readonly boundedText?: true;
   ended: boolean;
 }
 
@@ -204,14 +232,13 @@ export function startRunTrace(
   let closed = false;
   const { developmentTraceText, labels: liveLabels, policy } = options ?? {};
   const { destination, root: rootText } = developmentTraceText ?? {};
-  const rootTextLimit =
-    rootText === undefined ? undefined : Math.min(MAX_ROOT_TEXT_BYTES, rootText.payloadBytes);
+  const textLimit = Math.min(MAX_TRACE_TEXT_BYTES, rootText?.payloadBytes ?? MAX_TRACE_TEXT_BYTES);
   // UTF-16 code units are a lower bound on the size after JSON escaping and UTF-8 encoding.
   const candidate = (value: unknown): string | undefined =>
-    rootTextLimit !== undefined &&
+    rootText !== undefined &&
     typeof value === 'string' &&
     value.length > 0 &&
-    value.length <= rootTextLimit
+    value.length <= textLimit
       ? value
       : undefined;
   let input = candidate(rootText?.input);
@@ -221,24 +248,26 @@ export function startRunTrace(
     span: Span,
     key: 'gen_ai.input.messages' | 'gen_ai.output.messages' | 'gen_ai.tool.call.arguments',
     value: unknown,
-    bounds?: { readonly limit: number; readonly privateUser: boolean },
+    bound?: 'model' | 'root',
+    privateUser = false,
   ): void => {
     if (
-      (closed && bounds === undefined) ||
+      (closed && bound !== 'root') ||
       destination === undefined ||
       liveLabels === undefined ||
       policy === undefined
     )
       return;
-    const currentLabels = [...liveLabels(bounds !== undefined)];
-    if (bounds?.privateUser) currentLabels.push('private-user');
+    const currentLabels = [...liveLabels(bound === 'root')];
+    if (privateUser) currentLabels.push('private-user');
     if (inBrowserOnly(policy, currentLabels) || !labelsAllow(policy, currentLabels, destination))
       return;
     try {
+      if (bound === 'model' && remainingTextBytes(value, textLimit) < 0) return;
       const encoded = JSON.stringify(value);
       if (
         encoded !== undefined &&
-        (bounds === undefined || new TextEncoder().encode(encoded).byteLength <= bounds.limit)
+        (bound === undefined || new TextEncoder().encode(encoded).byteLength <= textLimit)
       )
         span.setAttribute(key, encoded);
     } catch {}
@@ -248,19 +277,25 @@ export function startRunTrace(
     content: string | undefined,
     privateUser: boolean,
   ): void => {
-    if (content === undefined || rootTextLimit === undefined) return;
+    if (content === undefined) return;
     text(
       root,
       role === 'user' ? 'gen_ai.input.messages' : 'gen_ai.output.messages',
       [{ role, parts: [{ type: 'text', content }] }],
-      { limit: rootTextLimit, privateUser },
+      'root',
+      privateUser,
     );
   };
   const end = (record: StepRecord, result: TraceResult | CapabilityResult): void => {
     if (record.ended) return;
     record.ended = true;
     if (record.kind === 'model' && result.status === 'ok' && 'output' in result)
-      text(record.span, 'gen_ai.output.messages', result.output);
+      text(
+        record.span,
+        'gen_ai.output.messages',
+        result.output,
+        record.boundedText ? 'model' : undefined,
+      );
     record.span.setAttributes(
       attributes({
         'galaxie.step.status': result.status,
@@ -328,12 +363,15 @@ export function startRunTrace(
           },
           ancestor?.context ?? rootContext,
         );
-        if (step.kind === 'model') text(span, 'gen_ai.input.messages', step.input);
+        const boundedText = step.kind === 'model' ? step.boundedText : undefined;
+        if (step.kind === 'model')
+          text(span, 'gen_ai.input.messages', step.input, boundedText ? 'model' : undefined);
         const record: StepRecord = {
           kind: step.kind,
           span,
           context: trace.setSpan(ancestor?.context ?? rootContext, span),
           depth: (ancestor?.depth ?? 0) + 1,
+          ...(boundedText === undefined ? {} : { boundedText }),
           ended: false,
         };
         const handle: TraceHandle = {

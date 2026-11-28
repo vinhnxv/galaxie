@@ -8,14 +8,27 @@ import {
   type ModelCall,
   type RunEvent,
   type RunRequest,
+  type RuntimeOptions,
 } from '@galaxie-ai/core';
+import type { BaseChatModel } from '@langchain/core/language_models/chat_models';
+import { AIMessage, AIMessageChunk } from '@langchain/core/messages';
 import { expect, test, vi } from 'vitest';
 import { z } from 'zod';
+import { createSpanRecorder, serializeSpans } from '../../core/test/span-tree.js';
 import { createMockLatch, MockChatModel } from '../../models/src/mock.js';
 import { adapterFailure } from '../src/errors.js';
 import { createGoAdapter, type GoAgent } from '../src/index.js';
+import { MAX_BRIDGE_BYTES } from '../src/protocol.js';
+import * as goStream from '../src/stream.js';
 import { MAX_DELTA_LENGTH } from '../src/stream.js';
-import { collect, FakeGoWorker, failResult, okResult, type Program } from './support-go.js';
+import {
+  collect,
+  FakeGoWorker,
+  failResult,
+  okResult,
+  type Program,
+  pausedResult,
+} from './support-go.js';
 
 const agent: GoAgent = {
   wasm: { url: 'http://127.0.0.1/go/agent.wasm', sha256: 'a'.repeat(64), bytes: 1024 },
@@ -65,6 +78,10 @@ async function harness(
     /** Pause after each event the adapter yields, as a slow consumer of its generator would. */
     readonly pauseMs?: number;
     readonly safety?: NonNullable<Parameters<typeof createRuntime>[0]['outputSafety']>;
+    readonly traceText?: boolean;
+    readonly budgets?: RuntimeOptions['budgets'];
+    readonly credential?: string;
+    readonly wrapLease?: (lease: ModelCall) => ModelCall;
   } = {},
 ) {
   const worker = new FakeGoWorker(program, workerOptions);
@@ -72,8 +89,9 @@ async function harness(
   adjust(model);
   const adapter = createGoAdapter({ createWorker: () => worker });
   const pauseMs = streaming.pauseMs;
+  const wrapLease = streaming.wrapLease;
   const executor =
-    pauseMs === undefined
+    pauseMs === undefined && wrapLease === undefined
       ? adapter
       : {
           ...adapter,
@@ -83,25 +101,49 @@ async function harness(
               ...prepared,
               run: (request: Parameters<typeof prepared.run>[0]) =>
                 (async function* () {
-                  for await (const event of prepared.run(request)) {
+                  const observed =
+                    wrapLease === undefined
+                      ? request
+                      : {
+                          ...request,
+                          models: {
+                            begin: async (...args: Parameters<typeof request.models.begin>) =>
+                              wrapLease(await request.models.begin(...args)),
+                          },
+                        };
+                  for await (const event of prepared.run(observed)) {
                     yield event;
-                    await new Promise<void>((resolve) => setTimeout(resolve, pauseMs));
+                    if (pauseMs !== undefined)
+                      await new Promise<void>((resolve) => setTimeout(resolve, pauseMs));
                   }
                 })(),
             };
           },
         };
+  const { exporter, provider: tracerProvider } = createSpanRecorder();
   const runtime = createRuntime({
     appId: 'adk-go-test',
     executors: [executor],
     outputSafety: streaming.safety ?? (() => 'allow'),
+    tracerProvider,
+    ...(streaming.traceText ? { developmentTraceText: { destination: 'user-device' } } : {}),
+    ...(streaming.budgets === undefined ? {} : { budgets: streaming.budgets }),
   });
+  const credential = streaming.credential;
+  const hostModel =
+    credential === undefined
+      ? model
+      : (options: { credential: string }) => {
+          expect(options.credential).toBe(credential);
+          return model;
+        };
   const instance = await runtime.create(definition, {
     principalScope: 'fixture',
     agent: streaming.stream ? { ...agent, stream: true } : agent,
-    services: { chatModels: { mock: model } },
+    services: { chatModels: { mock: hostModel } },
     models: {
-      providers: { mock: provider },
+      providers: { mock: credential === undefined ? provider : { ...provider, credential: true } },
+      ...(credential === undefined ? {} : { getCredential: () => credential }),
       roles: {
         answer: { providers: ['mock'], allow: ['in-browser'], maxTokens: 100 },
         summary: { providers: ['mock'], allow: ['in-browser'], maxTokens: 37 },
@@ -121,12 +163,16 @@ async function harness(
     },
   });
   await instance.prepare();
-  return { worker, runtime, instance, capability, model };
+  const chats = () =>
+    exporter
+      .getFinishedSpans()
+      .filter((span) => span.attributes['gen_ai.operation.name'] === 'chat');
+  return { worker, runtime, instance, capability, model, chats, exporter };
 }
 const last = (events: RunEvent[]): RunEvent | undefined => events.at(-1);
 
 test('a run serves a model request through the router and returns the final text', async () => {
-  const { instance, runtime, worker, model } = await harness(
+  const { instance, runtime, worker, model, chats } = await harness(
     async (api) => {
       const reply = JSON.parse(await api.call('model', modelPayload('hello'))) as {
         content: string;
@@ -148,6 +194,19 @@ test('a run serves a model request through the router and returns the final text
   });
   expect(worker.received.map((message) => message.kind)).toEqual(['run', 'reply']);
   expect(model.maxTokens).toEqual([100]);
+  expect(chats()).toHaveLength(1);
+  expect(chats()[0]?.attributes).toMatchObject({
+    'gen_ai.usage.input_tokens': 3,
+    'gen_ai.usage.output_tokens': 2,
+    'gen_ai.provider.name': 'galaxie-mock',
+    'gen_ai.request.model': 'mock-1',
+    'galaxie.model.provider': 'mock',
+    'galaxie.destination.class': 'in-browser',
+    'galaxie.output_safety': 'allowed',
+    'galaxie.step.status': 'ok',
+  });
+  expect(chats()[0]?.attributes).not.toHaveProperty(['gen_ai.input.messages']);
+  expect(chats()[0]?.attributes).not.toHaveProperty(['gen_ai.output.messages']);
   await runtime.dispose();
   expect(worker.terminated).toBe(true);
 });
@@ -427,7 +486,7 @@ test('a fast consumer receives every delta from a many-chunk scripted Worker run
 
 test('a streaming run emits checked text deltas in order and the program gets one final reply', async () => {
   const replies: string[] = [];
-  const { instance, runtime, model } = await harness(
+  const { instance, runtime, model, chats } = await harness(
     async (api) => {
       const reply = JSON.parse(await api.call('model', streamRequest('hello'))) as {
         content: string;
@@ -435,7 +494,13 @@ test('a streaming run emits checked text deltas in order and the program gets on
       replies.push(reply.content);
       return okResult(reply.content);
     },
-    { hello: { id: 'a', text: 'alpha beta gamma' } },
+    {
+      hello: {
+        id: 'a',
+        text: 'alpha beta gamma',
+        usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8 },
+      },
+    },
     {},
     undefined,
     undefined,
@@ -451,6 +516,12 @@ test('a streaming run emits checked text deltas in order and the program gets on
   expect(replies).toEqual(['alpha beta gamma']);
   expect(model.maxTokens).toEqual([100]);
   expect(last(events)).toMatchObject({ type: 'output', output: 'alpha beta gamma' });
+  expect(chats()).toHaveLength(1);
+  expect(chats()[0]?.attributes).toMatchObject({
+    'gen_ai.usage.input_tokens': 5,
+    'gen_ai.usage.output_tokens': 3,
+    'galaxie.step.status': 'ok',
+  });
   expect(
     events.every(
       (event) =>
@@ -597,7 +668,7 @@ test('a long delta is split at the bound and never inside a surrogate pair', asy
 test('an abort mid-stream stops further deltas and settles the run cancelled', async () => {
   const gate = Promise.withResolvers<void>();
   let checks = 0;
-  const { instance, runtime } = await harness(
+  const { instance, runtime, chats } = await harness(
     async (api) => {
       await api.call('model', streamRequest('hello')).catch(() => undefined);
       await api.cancelled;
@@ -609,6 +680,7 @@ test('an abort mid-stream stops further deltas and settles the run cancelled', a
     undefined,
     {
       stream: true,
+      traceText: true,
       safety: async (): Promise<'allow'> => {
         checks += 1;
         if (checks === 2) await gate.promise;
@@ -629,6 +701,7 @@ test('an abort mid-stream stops further deltas and settles the run cancelled', a
   await cancelling;
   expect(last(events)?.type).toBe('cancelled');
   expect(streamed(events, 'messages')).toEqual([{ author: 'writer', text: 'alpha ' }]);
+  expectCancelledChat(chats());
   await runtime.dispose();
 });
 
@@ -653,7 +726,7 @@ test('an unknown program failure code maps to executor_error', async () => {
 
 test('cancelling a run asks the program to stop and waits for it', async () => {
   const latch = createMockLatch();
-  const { instance, runtime, worker } = await harness(
+  const { instance, runtime, worker, chats } = await harness(
     async (api) => {
       const pending = api.call('model', modelPayload('slow')).catch(() => '');
       await api.cancelled;
@@ -672,6 +745,7 @@ test('cancelling a run asks the program to stop and waits for it', async () => {
   expect(last(events)).toMatchObject({ type: 'cancelled' });
   expect(worker.received.map((message) => message.kind)).toContain('cancel');
   expect(worker.terminated).toBe(false);
+  expectCancelledChat(chats());
   await runtime.dispose();
 });
 
@@ -717,7 +791,7 @@ test('a reused call ID terminates the Worker', async () => {
 
 test('a Worker exit during a run fails the run unavailable', async () => {
   const latch = createMockLatch();
-  const { instance, runtime, worker } = await harness(
+  const { instance, runtime, worker, chats } = await harness(
     async (api) => {
       await api.call('model', modelPayload('slow')).catch(() => '');
       await new Promise<void>(() => {});
@@ -732,6 +806,427 @@ test('a Worker exit during a run fails the run unavailable', async () => {
     error: { code: 'unavailable' },
   });
   await runtime.dispose();
+  expect(chats()).toHaveLength(1);
+  expect(chats()[0]?.attributes).toMatchObject({
+    'galaxie.step.status': 'error',
+    'error.type': 'GalaxieError',
+  });
+});
+
+function expectCancelledChat(
+  chats: ReturnType<Awaited<ReturnType<typeof harness>>['chats']>,
+): void {
+  expect(chats).toHaveLength(1);
+  expect(chats[0]?.status.code).toBe(0);
+  expect(chats[0]?.attributes).toMatchObject({ 'galaxie.step.status': 'cancelled' });
+  expect(chats[0]?.attributes).not.toHaveProperty(['error.type']);
+  expect(chats[0]?.attributes).not.toHaveProperty(['gen_ai.output.messages']);
+}
+
+test('disposing the Go instance closes one in-flight model span as cancelled', async () => {
+  const wait = createMockLatch();
+  const { instance, runtime, chats } = await harness(
+    async (api) => {
+      void api.call('model', modelPayload('slow')).catch(() => undefined);
+      await api.cancelled;
+      return failResult('cancelled');
+    },
+    { slow: { id: 'a', text: 'late reply', wait } },
+  );
+  try {
+    const { runId } = await instance.start({ prompt: 'slow' });
+    const events = collect(instance.events(runId));
+    await wait.entered;
+    await instance.dispose();
+    expect(last(await events)?.type).toBe('cancelled');
+    wait.release();
+    expectCancelledChat(chats());
+  } finally {
+    wait.release();
+    await runtime.dispose();
+  }
+});
+
+test.each(['output', 'interaction'] as const)(
+  'closes an in-flight Go span as an error when the segment yields %s',
+  async (terminal) => {
+    const wait = createMockLatch();
+    const { instance, runtime, chats, exporter } = await harness(
+      async (api) => {
+        void api.call('model', modelPayload('slow')).catch(() => undefined);
+        await wait.entered;
+        return terminal === 'output' ? okResult('done') : pausedResult();
+      },
+      {
+        slow: {
+          id: 'a',
+          text: 'late reply',
+          wait,
+          usage: { input_tokens: 3, output_tokens: 2, total_tokens: 5 },
+        },
+      },
+      {},
+      undefined,
+      undefined,
+      { traceText: true },
+    );
+    try {
+      const { runId } = await instance.start({ prompt: 'slow' });
+      for await (const event of instance.events(runId)) {
+        if (event.type === terminal || event.type === 'error') break;
+      }
+      await vi.waitFor(() => {
+        const root = exporter
+          .getFinishedSpans()
+          .find((span) => span.name.startsWith('invoke_agent'));
+        expect(root?.attributes['galaxie.run.status']).toBe(
+          terminal === 'output' ? 'succeeded' : 'waiting_input',
+        );
+      });
+      expect(chats()).toHaveLength(1);
+      expect(chats()[0]?.attributes).toMatchObject({
+        'galaxie.step.status': 'error',
+        'error.type': 'GalaxieError',
+      });
+      wait.release();
+      await Promise.resolve();
+      expect(chats()).toHaveLength(1);
+      expect(chats()[0]?.attributes).not.toHaveProperty(['gen_ai.usage.input_tokens']);
+      expect(chats()[0]?.attributes).not.toHaveProperty(['gen_ai.output.messages']);
+    } finally {
+      wait.release();
+      await runtime.dispose();
+    }
+  },
+);
+
+test.each([
+  ['start', 'success'],
+  ['end', 'success'],
+  ['start', 'failure'],
+  ['end', 'failure'],
+] as const)(
+  'keeps Go lease settlement on a recorder %s error after provider %s',
+  async (at, outcome) => {
+    const worker = new FakeGoWorker(async (api) => {
+      try {
+        await api.call('model', modelPayload('hello'));
+        return okResult('done');
+      } catch (error) {
+        return failResult((error as Error).message);
+      }
+    });
+    const model = new MockChatModel({
+      hello:
+        outcome === 'failure'
+          ? { error: new Error('provider failure') }
+          : {
+              id: 'a',
+              text: 'reply',
+              usage: { input_tokens: 3, output_tokens: 2, total_tokens: 5 },
+            },
+    });
+    const end = vi.fn<ModelCall['end']>();
+    const fail = vi.fn<ModelCall['fail']>();
+    const lease: ModelCall = {
+      providerId: 'mock',
+      destination: 'in-browser',
+      maxTokens: 100,
+      outputSafetyOutcome: 'unset',
+      checkOutput: async () => {},
+      end,
+      fail,
+    };
+    const fault = (): never => {
+      throw new Error('recorder failure');
+    };
+    const start = vi.fn(at === 'start' ? fault : () => ({ end: fault }));
+    const signal = new AbortController().signal;
+    const prepared = await createGoAdapter({ createWorker: () => worker }).prepare(
+      agent,
+      { chatModels: { mock: model } },
+      { signal },
+    );
+    const request: RunRequest = {
+      runId: 'run' as RunRequest['runId'],
+      sessionId: 'session' as RunRequest['sessionId'],
+      command: { type: 'start', input: { prompt: 'hello' } },
+      signal,
+      trace: { recordsText: true, start },
+      capabilities: { call: vi.fn() },
+      models: { begin: async () => lease },
+      limits: { steps: 10 },
+    };
+    try {
+      const events: ExecutorEvent[] = [];
+      for await (const event of prepared.run(request)) events.push(event);
+      expect(start).toHaveBeenCalledOnce();
+      if (outcome === 'success') {
+        expect(events.at(-1)).toMatchObject({ type: 'output', output: 'done' });
+        expect(end).toHaveBeenCalledExactlyOnceWith({ inputTokens: 3, outputTokens: 2 });
+        expect(fail).not.toHaveBeenCalled();
+      } else {
+        expect(events.at(-1)).toMatchObject({ type: 'error' });
+        expect(fail).toHaveBeenCalledOnce();
+        expect(end).not.toHaveBeenCalled();
+      }
+    } finally {
+      await prepared.dispose();
+    }
+  },
+);
+
+test.each(['provider', 'blocked', 'budget'] as const)(
+  'settles a dispatched model span before the %s run failure',
+  async (failure) => {
+    const { instance, runtime, chats, exporter } = await harness(
+      async (api) => {
+        try {
+          await api.call('model', modelPayload('hello'));
+          await api.cancelled;
+          return failResult('cancelled');
+        } catch (error) {
+          return failResult((error as Error).message);
+        }
+      },
+      {
+        hello:
+          failure === 'provider'
+            ? { error: new Error('PROVIDER_ERROR_CANARY') }
+            : {
+                id: 'a',
+                text: 'reply',
+                usage: { input_tokens: 75, output_tokens: 30, total_tokens: 105 },
+              },
+      },
+      {},
+      undefined,
+      undefined,
+      {
+        traceText: true,
+        budgets: { tokens: 100 },
+        safety: () => (failure === 'blocked' ? 'block' : 'allow'),
+      },
+    );
+    try {
+      const { runId } = await instance.start({ prompt: 'hello' });
+      expect(last(await collect(instance.events(runId)))).toMatchObject({
+        type: 'error',
+        error: {
+          code:
+            failure === 'budget'
+              ? 'budget_exceeded'
+              : failure === 'blocked'
+                ? 'denied'
+                : 'unavailable',
+        },
+      });
+      expect(chats()).toHaveLength(1);
+      const attributes = chats()[0]?.attributes;
+      if (failure === 'budget') {
+        expect(attributes).toMatchObject({
+          'galaxie.step.status': 'ok',
+          'gen_ai.usage.input_tokens': 75,
+          'gen_ai.usage.output_tokens': 30,
+        });
+      } else {
+        expect(attributes).toMatchObject({
+          'galaxie.step.status': 'error',
+          'error.type': 'GalaxieError',
+        });
+        expect(attributes).not.toHaveProperty(['gen_ai.output.messages']);
+        if (failure === 'blocked') expect(attributes?.['galaxie.output_safety']).toBe('blocked');
+      }
+      expect(serializeSpans(exporter.getFinishedSpans())).not.toContain('PROVIDER_ERROR_CANARY');
+    } finally {
+      await runtime.dispose();
+    }
+  },
+);
+
+test.each([
+  { scenario: 'unoffered tool', content: 'reply', tool: 'unoffered', code: 'invalid' },
+  {
+    scenario: 'non-string content',
+    content: [{ type: 'text' as const, text: 'reply' }],
+    code: 'unsupported',
+  },
+  { scenario: 'oversized reply', content: 'x'.repeat(MAX_BRIDGE_BYTES), code: 'unsupported' },
+  { scenario: 'cancel during tool marker', content: 'reply', tool: 'search', code: 'cancelled' },
+])('settles a dispatched model span for $scenario', async ({ content, tool, code }) => {
+  const cancel = code === 'cancelled';
+  const tools = [
+    { type: 'function', function: { name: 'search', parameters: { type: 'object' } } },
+  ];
+  const releaseMarker = Promise.withResolvers<void>();
+  const emitMarker = goStream.emitMarker;
+  const marker = cancel
+    ? vi.spyOn(goStream, 'emitMarker').mockImplementation(async (sink, step, name) => {
+        await emitMarker(sink, step, name);
+        // Keep the bridge call in flight until the consumer cancels on seeing the marker.
+        await releaseMarker.promise;
+      })
+    : undefined;
+  const end = vi.fn<ModelCall['end']>();
+  const fail = vi.fn<ModelCall['fail']>();
+  const { instance, runtime, worker, chats } = await harness(
+    (api) =>
+      Promise.race([
+        api.call('model', modelPayload('hello', { tools })).then(
+          () => okResult('done'),
+          (error: Error) => failResult(error.message),
+        ),
+        api.cancelled.then(() => failResult('cancelled')),
+      ]),
+    {},
+    {},
+    undefined,
+    (model) => {
+      const bound = {
+        invoke: async () =>
+          new AIMessage({
+            content,
+            tool_calls: tool === undefined ? [] : [{ id: 'call', name: tool, args: {} }],
+          }),
+      };
+      model.bindTools = vi.fn(() => bound as unknown as MockChatModel);
+    },
+    {
+      stream: cancel,
+      traceText: true,
+      wrapLease: (lease) => ({
+        ...lease,
+        get outputSafetyOutcome() {
+          return lease.outputSafetyOutcome;
+        },
+        end: (usage) => {
+          end(usage);
+          lease.end(usage);
+        },
+        fail: () => {
+          fail();
+          lease.fail();
+        },
+      }),
+    },
+  );
+  try {
+    const { runId } = await instance.start({ prompt: 'hello' });
+    const events: RunEvent[] = [];
+    for await (const event of instance.events(runId)) {
+      events.push(event);
+      if (cancel && event.type === 'stream' && event.mode === 'updates') {
+        expect(event.data).toMatchObject({ step: 'tool_call', tool: 'search' });
+        await instance.cancel(runId);
+        releaseMarker.resolve();
+      }
+    }
+    if (cancel) {
+      expect(last(events)).toMatchObject({ type: 'cancelled' });
+      expect(marker).toHaveBeenCalledOnce();
+      expect(worker.received.some((message) => message.kind === 'reply')).toBe(false);
+    } else {
+      expect(last(events)).toMatchObject({ type: 'error', error: { code } });
+    }
+    expect(chats()).toHaveLength(1);
+    const attributes = chats()[0]?.attributes;
+    expect(attributes).toMatchObject({ 'galaxie.step.status': cancel ? 'cancelled' : 'error' });
+    expect(attributes).toHaveProperty(['gen_ai.input.messages']);
+    expect(attributes).not.toHaveProperty(['gen_ai.output.messages']);
+    expect(fail).toHaveBeenCalledOnce();
+    expect(end).not.toHaveBeenCalled();
+  } finally {
+    releaseMarker.resolve();
+    marker?.mockRestore();
+    await runtime.dispose();
+  }
+});
+
+test('projects checked Go model text and omits each over-budget attribute whole', async () => {
+  const long = '😀\\"'.repeat(100);
+  const credential = 'ADK_GO_HOST_CREDENTIAL_CANARY';
+  const { instance, runtime, chats, exporter } = await harness(
+    async (api) => {
+      await api.call('model', modelPayload(long));
+      const tools = [
+        { type: 'function', function: { name: 'search', parameters: { type: 'object' } } },
+      ];
+      await api.call('model', {
+        role: 'answer',
+        options: { tools, stop: ['halt'] },
+        messages: [
+          { role: 'system', content: 'instructions' },
+          { role: 'user', content: 'short' },
+          {
+            role: 'assistant',
+            content: '',
+            toolCalls: [
+              {
+                id: 'previous',
+                type: 'function',
+                function: { name: 'search', arguments: '{"q":"INPUT_ARGUMENT_CANARY"}' },
+              },
+            ],
+          },
+          { role: 'tool', content: 'TOOL_ROLE_CANARY', tool_call_id: 'previous' },
+        ],
+      });
+      return okResult('done');
+    },
+    {},
+    {},
+    undefined,
+    (model) => {
+      const bound = {
+        invoke: async () =>
+          new AIMessage({
+            content: 'short reply',
+            response_metadata: { model: 'responded' },
+            tool_calls: [{ id: 'next', name: 'search', args: { q: 'OUTPUT_ARGUMENT_CANARY' } }],
+          }),
+      };
+      model.invoke = vi.fn(async () => new AIMessageChunk(long));
+      model.bindTools = vi.fn(() => bound as unknown as MockChatModel);
+      const getLsParams = vi.fn<BaseChatModel['getLsParams']>((options) => ({
+        ls_model_type: 'chat',
+        ls_provider: 'observed',
+        ls_model_name: options.stop?.[0] ?? 'long',
+      }));
+      Object.assign(model, { getLsParams });
+    },
+    { traceText: true, budgets: { payloadBytes: 256 }, credential },
+  );
+  try {
+    const { runId } = await instance.start({ prompt: 'short' });
+    expect(last(await collect(instance.events(runId)))).toMatchObject({
+      type: 'output',
+      output: 'done',
+    });
+    const [oversize, short] = chats();
+    expect(chats()).toHaveLength(2);
+    expect(oversize?.attributes).not.toHaveProperty(['gen_ai.input.messages']);
+    expect(oversize?.attributes).not.toHaveProperty(['gen_ai.output.messages']);
+    expect(short?.attributes).toMatchObject({
+      'gen_ai.provider.name': 'observed',
+      'gen_ai.request.model': 'halt',
+      'gen_ai.response.model': 'responded',
+      'gen_ai.input.messages': JSON.stringify([
+        { role: 'system', parts: [{ type: 'text', content: 'instructions' }] },
+        { role: 'user', parts: [{ type: 'text', content: 'short' }] },
+      ]),
+      'gen_ai.output.messages': JSON.stringify([
+        { role: 'assistant', parts: [{ type: 'text', content: 'short reply' }] },
+      ]),
+    });
+    expect(serializeSpans(chats())).not.toMatch(
+      /INPUT_ARGUMENT_CANARY|OUTPUT_ARGUMENT_CANARY|TOOL_ROLE_CANARY/,
+    );
+    expect(serializeSpans(exporter.getFinishedSpans())).not.toContain(credential);
+    expect(short?.attributes).not.toHaveProperty(['gen_ai.usage.input_tokens']);
+    expect(short?.attributes).not.toHaveProperty(['gen_ai.usage.output_tokens']);
+  } finally {
+    await runtime.dispose();
+  }
 });
 
 test('a prompt above the bridge limit fails unsupported without reaching the program', async () => {

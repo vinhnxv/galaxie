@@ -235,6 +235,7 @@ async function checkStream(
     },
     seen: new Set(),
     leases: new Set(),
+    allowModelText: true,
     streaming: true,
     modelCalls: 0,
     events: [],

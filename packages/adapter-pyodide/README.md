@@ -47,6 +47,23 @@ still differ from the reservation. Coverage uses mocks and injected provider
 fakes only; no real provider limit behavior is measured. See
 [provider limits](../models/README.md#output-token-limits).
 
+The host records one `chat` span per dispatched model call through the path
+shared by LangGraph Python, ADK Python, DSPy and Pydantic AI. The segment root
+parents the span, and in-memory span tests exercise the LangGraph Python host
+path through a scripted Worker. Model text
+requires this prepared executor to have seen the run start on a fresh session.
+New starts on used sessions offer no text, including after Worker loss.
+A resume stays eligible when the same executor replaces the Worker and reads
+the pause from the checkpoint store, provided no newer run has started on that
+session. In the Pyodide adapter, a checkpoint read that finds stored history
+during the start segment stops further text capture for the run.
+Eligibility is keyed by run and session. The executor cannot detect content
+that agent code carries across sessions in a Python module global or
+cross-thread store. If that content becomes model input in a later fresh run,
+it would be recorded under the later run's labels when the destination and
+byte limit admit it. This was not reproduced.
+See [development tracing](../../docs/guides/tracing.md#default-filter-and-development-text).
+
 `galaxie.bridge/v2` accepts JSON strings up to 1,048,576 UTF-8 bytes. It carries boot,
 run, pending, checkpoint, model, capability, abort and result operations. Both directions validate the
 closed envelopes and payloads without code generation. Model replies reach Python

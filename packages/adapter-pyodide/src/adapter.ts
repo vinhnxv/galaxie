@@ -10,7 +10,6 @@ import {
   type InteractionId,
   type ModelCall,
   type ModelPreparation,
-  type ModelUsage,
   type PendingInteraction,
   parseInteractionRequest,
   type RunRequest,
@@ -44,6 +43,7 @@ import {
 } from './bridge.js';
 import { adkCheckpointValues, checkpointBytes, dspyCheckpointValues } from './checkpoints.js';
 import { adapterFailure, failureCode } from './errors.js';
+import { type BrokeredModelTrace, type ModelTraceReply, startModelTrace } from './model-trace.js';
 import type { LockedWheel, PythonFramework } from './runtime-files.js';
 import { GrowingOutput, outputText, toolCalls } from './tool-calls.js';
 
@@ -162,6 +162,7 @@ class Connection {
 }
 interface LeasedCall {
   readonly lease: ModelCall;
+  trace?: BrokeredModelTrace | undefined;
   settled: boolean;
 }
 interface ActiveRun {
@@ -177,11 +178,13 @@ interface ActiveRun {
   cancellation?: Promise<void>;
   finishCancellation?: () => void;
 }
-function finish(active: ActiveRun, call: LeasedCall, usage?: ModelUsage, succeeded = false): void {
+function finish(active: ActiveRun, call: LeasedCall, result?: ModelTraceReply): void {
   if (call.settled) return;
   call.settled = true;
   active.leases.delete(call);
-  if (succeeded) call.lease.end(usage);
+  // Settling the lease can synchronously close the run when usage exhausts its budget.
+  call.trace?.end(result);
+  if (result !== undefined) call.lease.end(result.usage);
   else call.lease.fail();
 }
 function object(value: unknown): value is Record<string, unknown> {
@@ -327,6 +330,8 @@ export function createPyodideAdapter(
       let disposed = false;
       const sessions = new Set<string>();
       const lostSessions = new Set<string>();
+      // A missing entry is a fresh session. Keep seen sessions even if their Worker is lost.
+      const modelTextRuns = new Map<string, RunRequest['runId'] | null>();
       const paused = new Map<string, () => void>();
       const reads = new Map<
         string,
@@ -411,6 +416,17 @@ export function createPyodideAdapter(
               const value = await services.checkpoints?.request(
                 checkpointBytes({ ...(message.payload as object), executor: executorId }, 'decode'),
               );
+              const storedHistory =
+                (input.op === 'get' && value != null) ||
+                (input.op === 'list' && Array.isArray(value) && value.length > 0);
+              // A start may load earlier history. Pending and resume reads of a known
+              // session can instead contain the current run's own state.
+              if (
+                storedHistory &&
+                (!modelTextRuns.has(context.sessionId) ||
+                  (runContext && run.request.command.type === 'start'))
+              )
+                modelTextRuns.set(context.sessionId, null);
               if (
                 (framework === 'dspy' || framework === 'adk') &&
                 input.op === 'get' &&
@@ -561,6 +577,14 @@ export function createPyodideAdapter(
               };
               let reply: AIMessage | AIMessageChunk;
               let checked = '';
+              call.trace = startModelTrace(
+                run.request.trace,
+                lease,
+                provider,
+                modelOptions,
+                input.messages,
+                () => modelTextRuns.get(run.request.sessionId) !== run.request.runId,
+              );
               if (input.options.stream) {
                 let combined: AIMessageChunk | undefined;
                 const growing = new GrowingOutput();
@@ -622,14 +646,13 @@ export function createPyodideAdapter(
               // Validate the reply before settling usage or exposing it to Python.
               encodeBridge(success(message, result));
               const usage = (result as ModelReply).usage;
-              finish(
-                run,
-                call,
-                usage === undefined
-                  ? undefined
-                  : { inputTokens: usage.input_tokens, outputTokens: usage.output_tokens },
-                true,
-              );
+              finish(run, call, {
+                reply,
+                usage:
+                  usage === undefined
+                    ? undefined
+                    : { inputTokens: usage.input_tokens, outputTokens: usage.output_tokens },
+              });
               payload = result;
             }
             if (!run.cancelled && active === run && connection === client)
@@ -767,6 +790,12 @@ export function createPyodideAdapter(
               },
               'result',
               (id) => {
+                const seenSession = modelTextRuns.has(request.sessionId);
+                if (command.type === 'start' || !seenSession)
+                  modelTextRuns.set(
+                    request.sessionId,
+                    command.type === 'start' && !seenSession ? request.runId : null,
+                  );
                 run = {
                   id,
                   request,

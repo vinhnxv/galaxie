@@ -12,11 +12,13 @@ import { z } from 'zod';
 import {
   comparable,
   type Durability,
+  type RunCaseOptions,
   runCase,
   ScriptedChatModel,
 } from '../../examples/rag-browser/test/support/adk-go-ref/run.js';
 import { createGoAdapter } from '../../packages/adapter-go/src/index.js';
 import { decodeStored, encodeStored } from '../../packages/adapter-go/src/persist.js';
+import { createSpanRecorder } from '../../packages/core/test/span-tree.js';
 import { MemoryRecoveryStore } from '../../packages/core/test/support/memory-recovery-store.js';
 import {
   buildReference,
@@ -65,10 +67,15 @@ function storage(onReopen?: (bytes: MemoryByteCheckpoints, opened: number) => Pr
   };
 }
 
-function run(name: string, script: Script, durable: Durability): ReturnType<typeof runCase> {
+function run(
+  name: string,
+  script: Script,
+  durable?: Durability,
+  options?: RunCaseOptions,
+): ReturnType<typeof runCase> {
   if (!host) throw new Error('The host did not start.');
   const nodeHost = host;
-  return runCase(name, script, nodeHost.wasm, () => nodeHost.createWorker(), durable);
+  return runCase(name, script, nodeHost.wasm, () => nodeHost.createWorker(), durable, options);
 }
 
 test.skipIf(!goAvailable).each(pausing)(
@@ -83,6 +90,79 @@ test.skipIf(!goAvailable).each(pausing)(
     expect(observed.streams).toEqual(script.streams ?? []);
     // One open for the first life plus one per pause: no run kept a Worker across a reload.
     expect(opened()).toBe(1 + observed.pauses.length);
+  },
+  120000,
+);
+
+test.skipIf(!goAvailable).each([
+  ['in memory', false, true],
+  ['from checkpoints', false, false],
+  ['after reload', false, false],
+  ['from checkpoints', true, true],
+  ['after reload', true, false],
+] as const)(
+  'Go model text on resume %s with private-user trace admission = %s',
+  async (continuation, admitPrivate, recordsText) => {
+    const name = 'confirm-approve';
+    const { exporter, provider: tracerProvider } = createSpanRecorder();
+    const { durable, opened } = storage();
+    const stored = continuation !== 'in memory';
+    const expectedInput = JSON.stringify([
+      {
+        role: 'system',
+        parts: [
+          {
+            type: 'text',
+            content: 'Answer briefly.\n\nYou are an agent. Your internal name is "agent".',
+          },
+        ],
+      },
+      { role: 'user', parts: [{ type: 'text', content: 'Double 21.' }] },
+    ]);
+    try {
+      const observed = await run(name, scripts[name] as Script, stored ? durable : undefined, {
+        tracerProvider,
+        inputLabel: 'public',
+        developmentTraceText: { destination: 'user-device' },
+        reloadOnPause: continuation === 'after reload',
+        ...(admitPrivate
+          ? { dataPolicy: { 'private-user': { allow: ['in-browser', 'user-device'] } } }
+          : {}),
+        usage: [
+          { input_tokens: 4, output_tokens: 2, total_tokens: 6 },
+          { input_tokens: 8, output_tokens: 3, total_tokens: 11 },
+        ],
+      });
+      expect(comparable(observed)).toEqual(await readGolden(name));
+      expect(opened()).toBe(continuation === 'after reload' ? 2 : stored ? 1 : 0);
+      const chats = exporter
+        .getFinishedSpans()
+        .filter((span) => span.attributes['gen_ai.operation.name'] === 'chat');
+      expect(chats).toHaveLength(2);
+      expect(chats[0]?.attributes['gen_ai.input.messages']).toBe(expectedInput);
+      expect(chats[0]?.attributes).not.toHaveProperty(['gen_ai.output.messages']);
+      const continued = chats[1]?.attributes;
+      expect(continued).toMatchObject({
+        'galaxie.step.status': 'ok',
+        'galaxie.destination.class': 'in-browser',
+        'galaxie.model.provider': 'mock',
+        'gen_ai.usage.input_tokens': 8,
+        'gen_ai.usage.output_tokens': 3,
+      });
+      if (!recordsText) {
+        expect(continued).not.toHaveProperty(['gen_ai.input.messages']);
+        expect(continued).not.toHaveProperty(['gen_ai.output.messages']);
+      } else {
+        expect(continued?.['gen_ai.input.messages']).toBe(expectedInput);
+        expect(continued?.['gen_ai.output.messages']).toBe(
+          JSON.stringify([
+            { role: 'assistant', parts: [{ type: 'text', content: 'The result is 42.' }] },
+          ]),
+        );
+      }
+    } finally {
+      await tracerProvider.shutdown();
+    }
   },
   120000,
 );

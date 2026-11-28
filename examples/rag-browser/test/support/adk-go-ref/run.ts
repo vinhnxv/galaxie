@@ -7,15 +7,24 @@
 import {
   type AgentInstance,
   createRuntime,
+  type DataLabel,
   defineAgentDefinition,
   GalaxieError,
+  galaxieField,
   type RecoveryStore,
   type RunEvent,
   type RunId,
+  type RuntimeOptions,
   type SessionId,
 } from '@galaxie-ai/core';
 import { BaseChatModel } from '@langchain/core/language_models/chat_models';
-import { AIMessage, AIMessageChunk, type BaseMessage } from '@langchain/core/messages';
+import {
+  AIMessage,
+  AIMessageChunk,
+  type BaseMessage,
+  type StandardMessageStructure,
+  type UsageMetadata,
+} from '@langchain/core/messages';
 import { ChatGenerationChunk, type ChatResult } from '@langchain/core/outputs';
 import { z } from 'zod';
 import {
@@ -72,9 +81,11 @@ export interface Observed {
 export class ScriptedChatModel extends BaseChatModel {
   served = 0;
   readonly #replies: ReadonlyArray<ScriptedReply>;
-  constructor(replies: ReadonlyArray<ScriptedReply>) {
+  readonly #usage: readonly UsageMetadata[];
+  constructor(replies: ReadonlyArray<ScriptedReply>, usage: readonly UsageMetadata[] = []) {
     super({});
     this.#replies = replies;
+    this.#usage = usage;
   }
   override _llmType(): string {
     return 'galaxie-adk-go-scripted';
@@ -83,12 +94,14 @@ export class ScriptedChatModel extends BaseChatModel {
     return this;
   }
   override async _generate(_messages: BaseMessage[]): Promise<ChatResult> {
+    const usage = this.#usage[this.served];
     const reply = this.#replies[this.served++];
     if (reply === undefined) throw new GalaxieError('unavailable', 'No scripted reply is left.');
     if (reply.error !== undefined)
       throw new GalaxieError(reply.error as 'unavailable', 'A scripted model failure.');
-    const message = new AIMessage({
+    const message = new AIMessage<StandardMessageStructure>({
       content: reply.content ?? '',
+      ...(usage === undefined ? {} : { usage_metadata: usage }),
       tool_calls: (reply.toolCalls ?? []).map((call) => ({
         id: call.id,
         name: call.function.name,
@@ -190,10 +203,18 @@ export interface Durability {
   open(): Promise<DurableStore>;
 }
 
+export interface RunCaseOptions
+  extends Pick<RuntimeOptions, 'tracerProvider' | 'developmentTraceText' | 'dataPolicy'> {
+  readonly usage?: readonly UsageMetadata[];
+  readonly inputLabel?: DataLabel;
+  readonly reloadOnPause?: boolean;
+}
+
 /**
  * Runs the case. With `durable`, every pause ends the runtime and its Worker, reopens the storage
  * and restores the session in a new runtime with a new Worker before the answer is dispatched, so
- * the conversation travels only through the stored record.
+ * the conversation travels only through the stored record. `reloadOnPause: false` exercises
+ * the same checkpoint store without replacing the runtime.
  */
 export async function runCase(
   name: string,
@@ -201,10 +222,19 @@ export async function runCase(
   wasm: GoWasmReference,
   createWorker: () => GoWorkerPort,
   durable?: Durability,
+  options: RunCaseOptions = {},
 ): Promise<Observed> {
   const frames: Array<{ op: string; payload: unknown }> = [];
   let coldStartMs: number | undefined;
-  const model = new ScriptedChatModel(script.replies);
+  const { usage, inputLabel, reloadOnPause = true, ...runtimeOptions } = options;
+  const model = new ScriptedChatModel(script.replies, usage);
+  const caseDefinition =
+    inputLabel === undefined
+      ? definition
+      : {
+          ...definition,
+          input: z.object({ prompt: z.string().meta(galaxieField({ label: inputLabel })) }),
+        };
   interface Life {
     readonly runtime: ReturnType<typeof createRuntime>;
     readonly instance: AgentInstance<unknown, unknown>;
@@ -236,8 +266,9 @@ export async function runCase(
         }),
       ],
       outputSafety: () => 'allow',
+      ...runtimeOptions,
     });
-    const instance = await runtime.create(definition, {
+    const instance = await runtime.create(caseDefinition, {
       principalScope: 'fixture',
       ...(sessionId === undefined ? {} : { sessionId }),
       ...(store === undefined ? {} : { recovery: store.recovery }),
@@ -297,7 +328,7 @@ export async function runCase(
           if (!seen.has(interactionId)) {
             seen.add(interactionId);
             pauses.push(request);
-            if (durable !== undefined && !reload) {
+            if (durable !== undefined && reloadOnPause && !reload) {
               reload = true;
               break;
             }

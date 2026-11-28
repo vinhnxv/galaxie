@@ -47,10 +47,16 @@ behavior and the ADR-0012 guarantees are unchanged. Collector mapping, backend
 request and response readback, exporter limits and evaluator behavior are
 unmeasured for eligible root text. This change did not run the live stack.
 
-[ADR-0033](adr/0033-brokered-node-and-model-spans.md) defines host-side model
-spans and spans for explicitly reported LangGraph Python and ADK Go steps
-(`galaxie-d53.8`, `galaxie-d53.9`). Implementation and backend readback remain
-follow-up work.
+Part (a) of [ADR-0033](adr/0033-brokered-node-and-model-spans.md) is implemented.
+The shared Pyodide host path and the ADK Go host record `chat` spans for
+brokered model calls. In-memory tests exercise LangGraph Python through a
+scripted Worker and ADK Go through a scripted Worker and the reference WASM.
+Both adapters offer model text only for the latest run the prepared executor
+saw start on a session. Pyodide also requires a fresh session. The Go WASM
+tests preserve text eligibility on a known resume, including with checkpoints,
+and check omission after reload even when host policy admits `private-user`.
+Python node spans, Go agent-step spans (`galaxie-d53.8`, `galaxie-d53.9`) and
+backend readback remain follow-up work.
 
 The tracing-sink spike's score, browser and coverage result writers now use its
 local JSON serializer. Offline tests preserve all thirteen committed result
@@ -366,10 +372,11 @@ records measured self-hosted Langfuse 4.80.0 and
 through a fan-out collector: Node and Chromium export, host feedback scores,
 sessions, deterministic evaluation and JavaScript executor span coverage. The
 [spike results and version tables](../spikes/llmops-trace-sinks/README.md#measured-result-and-limits)
-are demonstrations on one maintainer machine, outside root CI; this documentation
-cycle ran no new measurement. Root input/output remains absent (`galaxie-d53.7`);
-Pyodide Python and ADK Go lack node/model spans in the in-memory coverage lane
-(`galaxie-d53.8`, `galaxie-d53.9`). Cloud and other Langfuse majors, other MLflow
+are demonstrations on one maintainer machine, outside root CI. They predate
+core's gated root text and the host-side `chat` spans for Pyodide and ADK Go.
+In-memory tests cover LangGraph Python and ADK Go model dispatches, usage and
+settlement. Python node and Go agent-step spans remain follow-ups, and backend
+readback of brokered model spans is unmeasured. Cloud and other Langfuse majors, other MLflow
 versions, delivery guarantees, capacity, UI views, real models/devices, other
 executors and Firefox/WebKit trace ingestion remain unmeasured. The guide records
 [browser teardown and authorization limits](guides/tracing.md#register-a-browser-exporter-in-the-host)

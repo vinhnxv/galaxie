@@ -9,6 +9,7 @@ import {
   type InteractionId,
   isGalaxieError,
   type PendingInteraction,
+  type RunId,
   toErrorInfo,
 } from '@galaxie-ai/core';
 import { type ConversationRecord, parseRunResult } from './bridge.js';
@@ -157,6 +158,8 @@ export function createGoAdapter(options: GoAdapterOptions): ExecutorAdapter<GoAg
       let settleRun: ((result: string) => void) | undefined;
       const lost = new Set<string>();
       const conversations = new Map<string, string>();
+      // A stored pause has no text eligibility until this executor has seen the run start.
+      const modelTextRuns = new Map<string, RunId>();
       const store = services.checkpoints;
       // The durable state of each hydrated session; the pause map below mirrors its pause.
       const stored = new Map<string, StoredConversation>();
@@ -409,11 +412,13 @@ export function createGoAdapter(options: GoAdapterOptions): ExecutorAdapter<GoAg
               throw adapterFailure('invalid');
             }
             if (!withinBridgeLimit(runRequest)) throw adapterFailure('unsupported');
+            if (command.type === 'start') modelTextRuns.set(request.sessionId, request.runId);
             const current: ActiveRun = {
               id: `r${++runCounter}`,
               request,
               seen: new Set(),
               leases: new Set(),
+              allowModelText: modelTextRuns.get(request.sessionId) === request.runId,
               streaming: agent.stream === true,
               events: [],
               position,
@@ -553,6 +558,7 @@ export function createGoAdapter(options: GoAdapterOptions): ExecutorAdapter<GoAg
           disposed = true;
           if (active) closeStream(active);
           stored.clear();
+          modelTextRuns.clear();
           known.clear();
           loading.clear();
           teardown();
