@@ -51,6 +51,7 @@
     "@langchain/core": "~1.2.20"
   },
   "devDependencies": {
-    "@langchain/core": "1.2.20"
+    "@langchain/core": "1.2.20",
+    "zod": "4.6.7"
   }
 }

@@ -1,7 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Nguyễn Xuân Vĩnh
 // SPDX-License-Identifier: Apache-2.0
 
-import { resolveProvider } from '@galaxie-ai/adapter-kit';
+import {
+  type BrokeredModelTrace,
+  type ModelTraceReply,
+  resolveProvider,
+  startModelTrace,
+} from '@galaxie-ai/adapter-kit';
 import {
   capabilityBindingPolicy,
   type ErrorCode,
@@ -10,7 +15,6 @@ import {
   type InteractionId,
   type ModelCall,
   type ModelPreparation,
-  type ModelUsage,
   type PendingInteraction,
   parseInteractionRequest,
   type RunRequest,
@@ -162,6 +166,7 @@ class Connection {
 }
 interface LeasedCall {
   readonly lease: ModelCall;
+  trace?: BrokeredModelTrace | undefined;
   settled: boolean;
 }
 interface ActiveRun {
@@ -171,17 +176,20 @@ interface ActiveRun {
   readonly leases: Set<LeasedCall>;
   readonly checkpoints: Set<Promise<void>>;
   readonly streams: ExecutorEvent[];
+  readonly previouslyUsedSession: boolean;
   modelCalls: number;
   wake(): void;
   cancelled: boolean;
   cancellation?: Promise<void>;
   finishCancellation?: () => void;
 }
-function finish(active: ActiveRun, call: LeasedCall, usage?: ModelUsage, succeeded = false): void {
+function finish(active: ActiveRun, call: LeasedCall, result?: ModelTraceReply): void {
   if (call.settled) return;
   call.settled = true;
   active.leases.delete(call);
-  if (succeeded) call.lease.end(usage);
+  // Settling the lease can synchronously close the run when usage exhausts its budget.
+  call.trace?.end(result);
+  if (result !== undefined) call.lease.end(result.usage);
   else call.lease.fail();
 }
 function object(value: unknown): value is Record<string, unknown> {
@@ -327,6 +335,7 @@ export function createPyodideAdapter(
       let disposed = false;
       const sessions = new Set<string>();
       const lostSessions = new Set<string>();
+      const restoredSessions = new Set<string>();
       const paused = new Map<string, () => void>();
       const reads = new Map<
         string,
@@ -411,6 +420,11 @@ export function createPyodideAdapter(
               const value = await services.checkpoints?.request(
                 checkpointBytes({ ...(message.payload as object), executor: executorId }, 'decode'),
               );
+              if (
+                (input.op === 'get' && value != null) ||
+                (input.op === 'list' && Array.isArray(value) && value.length > 0)
+              )
+                restoredSessions.add(context.sessionId);
               if (
                 (framework === 'dspy' || framework === 'adk') &&
                 input.op === 'get' &&
@@ -561,6 +575,16 @@ export function createPyodideAdapter(
               };
               let reply: AIMessage | AIMessageChunk;
               let checked = '';
+              call.trace = startModelTrace(
+                run.request.trace,
+                lease,
+                provider,
+                modelOptions,
+                input.messages,
+                () =>
+                  run.request.command.type === 'start' &&
+                  (run.previouslyUsedSession || restoredSessions.has(run.request.sessionId)),
+              );
               if (input.options.stream) {
                 let combined: AIMessageChunk | undefined;
                 const growing = new GrowingOutput();
@@ -622,14 +646,13 @@ export function createPyodideAdapter(
               // Validate the reply before settling usage or exposing it to Python.
               encodeBridge(success(message, result));
               const usage = (result as ModelReply).usage;
-              finish(
-                run,
-                call,
-                usage === undefined
-                  ? undefined
-                  : { inputTokens: usage.input_tokens, outputTokens: usage.output_tokens },
-                true,
-              );
+              finish(run, call, {
+                reply,
+                usage:
+                  usage === undefined
+                    ? undefined
+                    : { inputTokens: usage.input_tokens, outputTokens: usage.output_tokens },
+              });
               payload = result;
             }
             if (!run.cancelled && active === run && connection === client)
@@ -741,6 +764,8 @@ export function createPyodideAdapter(
           try {
             if (disposed || active) throw adapterFailure('invalid');
             const command = request.command;
+            const previouslyUsedSession =
+              sessions.has(request.sessionId) || lostSessions.has(request.sessionId);
             if (command.type === 'resume') {
               const interaction = await pending(request.sessionId, restoredDataOptions(request));
               if (interaction?.interactionId !== command.interactionId)
@@ -774,6 +799,7 @@ export function createPyodideAdapter(
                   leases: new Set(),
                   checkpoints: new Set(),
                   streams: [],
+                  previouslyUsedSession,
                   modelCalls: 0,
                   wake: () => wake(),
                   cancelled: false,

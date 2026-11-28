@@ -1,12 +1,28 @@
 // SPDX-FileCopyrightText: 2026 Nguyễn Xuân Vĩnh
 // SPDX-License-Identifier: Apache-2.0
 
-import { GalaxieError, type ModelCall, type RunRequest } from '@galaxie-ai/core';
+import {
+  createRuntime,
+  defineAgentDefinition,
+  GalaxieError,
+  galaxieField,
+  type ModelCall,
+  type RunEvent,
+  type RunRequest,
+  type RuntimeOptions,
+} from '@galaxie-ai/core';
 import type { BaseChatModel } from '@langchain/core/language_models/chat_models';
 import { AIMessage, AIMessageChunk, type StandardMessageStructure } from '@langchain/core/messages';
 import { afterEach, expect, test, vi } from 'vitest';
+import { z } from 'zod';
+import { createSpanRecorder, serializeSpans } from '../../core/test/span-tree.js';
 import { MockChatModel } from '../../models/src/mock.js';
-import { createPyodideAdapter, type PyodideWorkerPort } from '../src/adapter.js';
+import {
+  createPyodideAdapter,
+  type PyodideChatModel,
+  type PyodideServices,
+  type PyodideWorkerPort,
+} from '../src/adapter.js';
 import {
   BRIDGE_VERSION,
   type BridgeMessage,
@@ -137,44 +153,47 @@ function modelRoundTrip(
   worker: FixtureWorker,
   capability = false,
   options: ModelPayload['options'] = {},
+  messages: ModelPayload['messages'] = [{ role: 'user', content: 'capital' }],
+  rounds = 1,
 ): void {
   let run: BridgeMessage | undefined;
+  let modelCalls = 0;
+  const dispatchModel = (id: string): void =>
+    worker.emit({
+      v: BRIDGE_VERSION,
+      kind: 'request',
+      id,
+      op: 'model',
+      payload: { role: 'answer', messages, options },
+    });
   worker.handle = (message) => {
     if (message.kind === 'request' && message.op === 'run') {
       run = message;
-      worker.emit({
-        v: BRIDGE_VERSION,
-        kind: 'request',
-        id: `${message.id}/1`,
-        op: capability ? 'capability' : 'model',
-        payload: capability
-          ? {
-              name: 'docs.search@1',
-              input: { query: 'capital' },
-              effectScope: 'parent:task|child:task',
-            }
-          : { role: 'answer', messages: [{ role: 'user', content: 'capital' }], options },
-      });
-    } else if (message.kind === 'response' && message.op === 'capability' && run) {
-      if (!message.ok) worker.emit(failure(run, message.error.code, 'result'));
+      modelCalls = 0;
+      if (!capability) dispatchModel(`${message.id}/1`);
       else
         worker.emit({
           v: BRIDGE_VERSION,
           kind: 'request',
-          id: `${run.id}/2`,
-          op: 'model',
+          id: `${message.id}/1`,
+          op: 'capability',
           payload: {
-            role: 'answer',
-            messages: [{ role: 'user', content: 'capital' }],
-            options: {},
+            name: 'docs.search@1',
+            input: { query: 'capital' },
+            effectScope: 'parent:task|child:task',
           },
         });
+    } else if (message.kind === 'response' && message.op === 'capability' && run) {
+      if (!message.ok) worker.emit(failure(run, message.error.code, 'result'));
+      else dispatchModel(`${run.id}/2`);
     } else if (message.kind === 'response' && message.op === 'model' && run) {
-      worker.emit(
-        message.ok
-          ? success(run, { output: message.payload }, 'result')
-          : failure(run, message.error.code, 'result'),
-      );
+      if (message.ok && ++modelCalls < rounds) dispatchModel(`${run.id}/next-${modelCalls}`);
+      else
+        worker.emit(
+          message.ok
+            ? success(run, { output: message.payload }, 'result')
+            : failure(run, message.error.code, 'result'),
+        );
     }
   };
 }
@@ -182,6 +201,332 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
+
+const traceCredential = 'PYODIDE_HOST_CREDENTIAL_CANARY';
+
+async function traceHarness(
+  options: {
+    readonly provider?: PyodideChatModel;
+    readonly checkpoints?: PyodideServices['checkpoints'];
+    readonly useTracer?: boolean;
+    readonly runtime?: Pick<
+      RuntimeOptions,
+      'developmentTraceText' | 'dataPolicy' | 'budgets' | 'outputSafety'
+    >;
+  } = {},
+) {
+  vi.stubGlobal('fetch', async () => new Response('def create_agent(): pass'));
+  const workers: FixtureWorker[] = [];
+  const { exporter, provider: tracerProvider } = createSpanRecorder();
+  const runtime = createRuntime({
+    appId: 'python-model-trace',
+    executors: [setup(workers)],
+    outputSafety: () => 'allow',
+    ...(options.useTracer === false ? {} : { tracerProvider }),
+    ...options.runtime,
+  });
+  const implementation = options.provider ?? model();
+  const chatModels = { model: implementation };
+  const instance = await runtime.create(
+    defineAgentDefinition({
+      id: 'test/python-model-trace',
+      version: '1.0.0',
+      executor: 'langgraph-python',
+      input: z.object({ question: z.string().meta(galaxieField({ label: 'public' })) }),
+      models: { answer: { modality: 'text', languages: ['en'], defaultPolicy: 'local-only' } },
+      capabilities: {
+        optional: {
+          'docs.search@1': {
+            kind: 'read',
+            input: z.object({ query: z.string() }),
+            output: z.string().meta(galaxieField({ label: 'private-user' })),
+          },
+        },
+      },
+    }),
+    {
+      principalScope: 'fixture',
+      agent: descriptor,
+      services: {
+        chatModels,
+        ...(options.checkpoints === undefined ? {} : { checkpoints: options.checkpoints }),
+      },
+      models: {
+        providers: {
+          model: {
+            destination: 'in-browser',
+            modality: 'text',
+            features: ['streaming', 'tool-calling'],
+            languages: ['en'],
+            pricing: { inputPerToken: 0, outputPerToken: 0 },
+            ...(typeof implementation === 'function' ? { credential: true } : {}),
+          },
+        },
+        roles: { answer: { providers: ['model'], allow: ['in-browser'], maxTokens: 64 } },
+        getCredential: () => traceCredential,
+      },
+      bindings: {
+        'docs.search@1': {
+          kind: 'read',
+          destination: 'in-browser',
+          timeoutMs: 5000,
+          concurrency: 1,
+          grantScope: 'instance',
+          approval: 'none',
+          retry: 'none',
+          invoke: async () => 'private history',
+        },
+      },
+    },
+  );
+  await instance.prepare();
+  const worker = workers[0];
+  if (!worker) throw new Error('Missing fixture Worker.');
+  const spans = () => exporter.getFinishedSpans();
+  const chats = () => spans().filter((span) => span.attributes['gen_ai.operation.name'] === 'chat');
+  const roots = () =>
+    spans().filter((span) => span.attributes['gen_ai.operation.name'] === 'invoke_agent');
+  const dispose = async (): Promise<void> => {
+    await runtime.dispose();
+    await tracerProvider.shutdown();
+  };
+  const run = async (): Promise<readonly RunEvent[]> => {
+    const { runId } = await instance.start({ question: 'capital' });
+    const events: RunEvent[] = [];
+    for await (const event of instance.events(runId)) events.push(event);
+    return events;
+  };
+  return { worker, chatModels, instance, dispose, run, spans, chats, roots };
+}
+
+test('records the brokered model call under the segment root with validated usage', async () => {
+  const { worker, run, roots, chats, dispose } = await traceHarness();
+  try {
+    modelRoundTrip(worker);
+    expect(await run()).toContainEqual(expect.objectContaining({ type: 'output' }));
+    const [root] = roots();
+    const models = chats();
+    expect(models).toHaveLength(1);
+    expect(models[0]?.parentSpanContext?.spanId).toBe(root?.spanContext().spanId);
+    expect(models[0]?.attributes).toMatchObject({
+      'gen_ai.usage.input_tokens': 3,
+      'gen_ai.usage.output_tokens': 2,
+      'galaxie.step.status': 'ok',
+    });
+    expectNoModelText(models[0]?.attributes);
+  } finally {
+    await dispose();
+  }
+});
+
+function expectNoModelText(attributes: unknown): void {
+  expect(attributes).not.toHaveProperty(['gen_ai.input.messages']);
+  expect(attributes).not.toHaveProperty(['gen_ai.output.messages']);
+}
+
+const traceText = { developmentTraceText: { destination: 'user-device' } } as const;
+
+test('streaming produces two model spans with final usage while public events match the untraced run', async () => {
+  const provider = {
+    invoke: vi.fn(),
+    async *stream() {
+      yield new AIMessageChunk('part ');
+      yield new AIMessageChunk<StandardMessageStructure>({
+        content: 'two',
+        usage_metadata: { input_tokens: 4, output_tokens: 2, total_tokens: 6 },
+      });
+    },
+  } as unknown as BaseChatModel;
+  const observed: unknown[] = [];
+  for (const useTracer of [false, true]) {
+    const { worker, run, roots, chats, dispose } = await traceHarness({ provider, useTracer });
+    try {
+      modelRoundTrip(worker, false, { stream: true }, undefined, 2);
+      const handle = worker.handle;
+      worker.handle = (message) => {
+        if (message.kind === 'notify' && message.op === 'model-chunk') {
+          const runId = message.id.split('/')[0];
+          worker.emit({
+            ...message,
+            id: `${runId}/delta-${worker.sent.length}`,
+            op: 'stream',
+            payload: [[], 'messages', message.payload],
+          });
+        } else handle?.(message);
+      };
+      const events = await run();
+      const deltas = events.filter((event) => event.type === 'stream');
+      expect(deltas.map((event) => event.data)).toEqual(
+        ['part ', 'two', 'part ', 'two'].map((content) => ({ content })),
+      );
+      const final = events.at(-1);
+      expect(final).toMatchObject({ type: 'output', output: { content: 'part two' } });
+      observed.push([
+        deltas.map(({ executor, path, mode, data }) => ({ executor, path, mode, data })),
+        final?.type === 'output' ? final.output : undefined,
+      ]);
+      expect(chats()).toHaveLength(useTracer ? 2 : 0);
+      for (const span of chats()) {
+        expect(span.parentSpanContext?.spanId).toBe(roots()[0]?.spanContext().spanId);
+        expect(span.attributes).toMatchObject({
+          'gen_ai.usage.input_tokens': 4,
+          'gen_ai.usage.output_tokens': 2,
+          'galaxie.step.status': 'ok',
+        });
+      }
+    } finally {
+      await dispose();
+    }
+  }
+  expect(observed[1]).toEqual(observed[0]);
+});
+
+test.each([
+  ['provider', 'unavailable'],
+  ['final block', 'denied'],
+  ['stream block', 'denied'],
+  ['invalid reply', 'unsupported'],
+  ['invalid usage', 'invalid'],
+] as const)('settles a failed Pyodide model span once for %s', async (problem, code) => {
+  const provider = model();
+  const errorCanary = 'PYODIDE_PROVIDER_ERROR_CANARY';
+  if (problem === 'provider') vi.mocked(provider.invoke).mockRejectedValue(new Error(errorCanary));
+  if (problem === 'invalid reply')
+    vi.mocked(provider.invoke).mockResolvedValue(
+      new AIMessageChunk({ content: [{ type: 'text', text: 'invalid content' }] }),
+    );
+  if (problem === 'invalid usage')
+    vi.mocked(provider.invoke).mockResolvedValue(
+      new AIMessageChunk<StandardMessageStructure>({
+        content: 'invalid usage',
+        usage_metadata: { input_tokens: 4, output_tokens: 2, total_tokens: 8 },
+      }),
+    );
+  if (problem === 'stream block')
+    Object.assign(provider, {
+      async *stream() {
+        yield new AIMessageChunk('blocked chunk');
+      },
+    });
+  const { worker, run, chats, spans, dispose } = await traceHarness({
+    provider,
+    runtime: {
+      ...traceText,
+      outputSafety: () => (problem.endsWith('block') ? 'block' : 'allow'),
+    },
+  });
+  try {
+    modelRoundTrip(worker, false, problem === 'stream block' ? { stream: true } : {});
+    expect((await run()).at(-1)).toMatchObject({ type: 'error', error: { code } });
+    expect(chats()).toHaveLength(1);
+    expect(chats()[0]?.status.code).toBe(2);
+    expect(chats()[0]?.attributes).toMatchObject({
+      'galaxie.step.status': 'error',
+      'error.type': 'GalaxieError',
+    });
+    expect(chats()[0]?.attributes).not.toHaveProperty(['gen_ai.output.messages']);
+    if (problem.endsWith('block'))
+      expect(chats()[0]?.attributes['galaxie.output_safety']).toBe('blocked');
+    expect(serializeSpans(spans())).not.toContain(errorCanary);
+  } finally {
+    await dispose();
+  }
+});
+
+test.each(['cancel', 'dispose', 'worker loss'] as const)(
+  'settles an in-flight model span once on %s',
+  async (action) => {
+    const delayed = Promise.withResolvers<AIMessageChunk>();
+    const entered = Promise.withResolvers<void>();
+    const provider = model();
+    vi.mocked(provider.invoke).mockImplementation(() => {
+      entered.resolve();
+      return delayed.promise;
+    });
+    const { worker, instance, dispose, chats } = await traceHarness({
+      provider,
+      runtime: traceText,
+    });
+    modelRoundTrip(worker);
+    const handle = worker.handle;
+    worker.handle = (message) => {
+      if (message.kind === 'request' && message.op === 'abort') worker.emit(success(message, null));
+      else handle?.(message);
+    };
+    try {
+      const { runId } = await instance.start({ question: 'capital' });
+      const events = collect(instance.events(runId));
+      await entered.promise;
+      if (action === 'cancel') await instance.cancel(runId);
+      else if (action === 'dispose') await instance.dispose();
+      else for (const listener of worker.errors) listener();
+      const status = action === 'worker loss' ? 'error' : 'cancelled';
+      expect((await events).at(-1)).toMatchObject({ type: status });
+      delayed.resolve(new AIMessageChunk('ignored late reply'));
+      await Promise.resolve();
+      expect(chats()).toHaveLength(1);
+      expect(chats()[0]?.attributes['galaxie.step.status']).toBe(status);
+      expect(chats()[0]?.attributes['error.type']).toBe(
+        status === 'error' ? 'GalaxieError' : undefined,
+      );
+      expect(chats()[0]?.status.code).toBe(status === 'error' ? 2 : 0);
+      expect(chats()[0]?.attributes).not.toHaveProperty(['gen_ai.output.messages']);
+    } finally {
+      await dispose();
+    }
+  },
+);
+
+test.each(['missing provider', 'no tool binding', 'no reservation', 'settlement budget'] as const)(
+  'traces dispatches only and preserves successful usage through %s',
+  async (problem) => {
+    const provider = model();
+    const { worker, run, chatModels, chats, dispose } = await traceHarness({
+      provider,
+      runtime: {
+        ...(problem === 'no reservation' ? { budgets: { tokens: 0 } } : {}),
+        ...(problem === 'settlement budget' ? { budgets: { tokens: 64 } } : {}),
+      },
+    });
+    try {
+      if (problem === 'missing provider') Reflect.deleteProperty(chatModels, 'model');
+      if (problem === 'settlement budget')
+        vi.mocked(provider.invoke).mockResolvedValue(
+          new AIMessageChunk<StandardMessageStructure>({
+            content: 'used tokens',
+            usage_metadata: { input_tokens: 64, output_tokens: 14, total_tokens: 78 },
+          }),
+        );
+      modelRoundTrip(worker, false, problem === 'no tool binding' ? { tools: offeredTools } : {});
+      const handle = worker.handle;
+      worker.handle = (message) => {
+        if (message.kind === 'request' && message.op === 'abort')
+          worker.emit(success(message, null));
+        else handle?.(message);
+      };
+      const code =
+        problem === 'missing provider'
+          ? 'unavailable'
+          : problem === 'no tool binding'
+            ? 'unsupported'
+            : 'budget_exceeded';
+      expect((await run()).at(-1)).toMatchObject({ type: 'error', error: { code } });
+      if (problem === 'settlement budget') {
+        expect(chats()).toHaveLength(1);
+        expect(chats()[0]?.attributes).toMatchObject({
+          'galaxie.step.status': 'ok',
+          'gen_ai.usage.input_tokens': 64,
+          'gen_ai.usage.output_tokens': 14,
+        });
+      } else {
+        expect(provider.invoke).not.toHaveBeenCalled();
+        expect(chats()).toEqual([]);
+      }
+    } finally {
+      await dispose();
+    }
+  },
+);
 
 test.each(['headers', 'body'] as const)(
   'source preparation times out while waiting for %s and does not boot a Worker',
@@ -244,6 +589,261 @@ test('source preparation preserves explicit cancellation and clears its deadline
   expect(workers).toHaveLength(0);
   expect(vi.getTimerCount()).toBe(0);
 });
+
+test('records only projected checked text and metadata from the resolved provider with tools bound', async () => {
+  const provider = model();
+  const bound = {
+    invoke: vi.fn(
+      async () =>
+        new AIMessage({
+          content: 'checked reply',
+          response_metadata: { model_name: 'responded' },
+          tool_calls: [
+            { id: 'output-call', name: 'double', args: { q: 'OUTPUT_ARGUMENT_CANARY' } },
+          ],
+        }),
+    ),
+  };
+  provider.bindTools = vi.fn(() => bound as unknown as BaseChatModel);
+  provider.getLsParams = vi.fn<BaseChatModel['getLsParams']>((options) => ({
+    ls_model_type: 'chat',
+    ls_provider: 'observed',
+    ls_model_name: options.stop?.[0] ?? 'missing-stop',
+  }));
+  const factory = vi.fn(() => provider);
+  const { worker, run, chats, spans, dispose } = await traceHarness({
+    provider: factory,
+    runtime: traceText,
+  });
+  try {
+    modelRoundTrip(worker, false, { tools: offeredTools, stop: ['request-model'] }, [
+      { role: 'system', content: 'instructions' },
+      { role: 'user', content: 'question' },
+      {
+        role: 'assistant',
+        content: 'assistant text',
+        toolCalls: [
+          {
+            id: 'input-call',
+            type: 'function',
+            function: { name: 'double', arguments: '{"q":"INPUT_ARGUMENT_CANARY"}' },
+          },
+        ],
+      },
+      { role: 'tool', content: 'TOOL_RESULT_CANARY', tool_call_id: 'input-call' },
+    ]);
+    expect((await run()).at(-1)).toMatchObject({ type: 'output' });
+    expect(factory).toHaveBeenCalledExactlyOnceWith({ credential: traceCredential });
+    expect(bound.invoke).toHaveBeenCalledOnce();
+    expect(chats()).toHaveLength(1);
+    expect(chats()[0]?.attributes).toMatchObject({
+      'gen_ai.provider.name': 'observed',
+      'gen_ai.request.model': 'request-model',
+      'gen_ai.response.model': 'responded',
+      'galaxie.model.provider': 'model',
+      'galaxie.destination.class': 'in-browser',
+      'galaxie.output_safety': 'allowed',
+      'gen_ai.input.messages': JSON.stringify([
+        { role: 'system', parts: [{ type: 'text', content: 'instructions' }] },
+        { role: 'user', parts: [{ type: 'text', content: 'question' }] },
+        { role: 'assistant', parts: [{ type: 'text', content: 'assistant text' }] },
+      ]),
+      'gen_ai.output.messages': JSON.stringify([
+        { role: 'assistant', parts: [{ type: 'text', content: 'checked reply' }] },
+      ]),
+    });
+    expect(chats()[0]?.attributes).not.toHaveProperty(['gen_ai.usage.input_tokens']);
+    expect(chats()[0]?.attributes).not.toHaveProperty(['gen_ai.usage.output_tokens']);
+    expect(serializeSpans(chats())).not.toMatch(
+      /INPUT_ARGUMENT_CANARY|OUTPUT_ARGUMENT_CANARY|TOOL_RESULT_CANARY/,
+    );
+    expect(serializeSpans(spans())).not.toContain(traceCredential);
+  } finally {
+    await dispose();
+  }
+});
+
+test('omits each over-limit model text attribute but keeps a short call in the same segment', async () => {
+  const long = '😀\\"'.repeat(70);
+  const provider = model('short reply');
+  vi.mocked(provider.invoke).mockResolvedValueOnce(new AIMessageChunk(long));
+  const { worker, run, chats, dispose } = await traceHarness({
+    provider,
+    runtime: {
+      ...traceText,
+      budgets: { payloadBytes: 128 },
+    },
+  });
+  try {
+    modelRoundTrip(worker, false, {}, [{ role: 'user', content: long }]);
+    const handle = worker.handle;
+    worker.handle = (message) => {
+      if (message.kind === 'response' && message.op === 'model' && message.id.endsWith('/1')) {
+        // Replay the second worker request with a short prompt in the same run.
+        const id = message.id.split('/')[0];
+        worker.emit({
+          v: BRIDGE_VERSION,
+          kind: 'request',
+          id: `${id}/2`,
+          op: 'model',
+          payload: {
+            role: 'answer',
+            messages: [{ role: 'user', content: 'short' }],
+            options: {},
+          },
+        });
+      } else handle?.(message);
+    };
+    expect((await run()).at(-1)).toMatchObject({ type: 'output' });
+    expect(chats()).toHaveLength(2);
+    expectNoModelText(chats()[0]?.attributes);
+    expect(chats()[1]?.attributes).toMatchObject({
+      'gen_ai.input.messages': JSON.stringify([
+        { role: 'user', parts: [{ type: 'text', content: 'short' }] },
+      ]),
+      'gen_ai.output.messages': JSON.stringify([
+        { role: 'assistant', parts: [{ type: 'text', content: 'short reply' }] },
+      ]),
+    });
+  } finally {
+    await dispose();
+  }
+});
+
+test('withholds model text after a private capability result and on the next start with public labels', async () => {
+  const { worker, instance, run, chats, roots, dispose } = await traceHarness({
+    runtime: traceText,
+  });
+  try {
+    const history: ModelPayload['messages'] = [
+      { role: 'user', content: 'carried private history' },
+    ];
+    modelRoundTrip(worker, true, {}, history);
+    expect((await run()).at(-1)).toMatchObject({ type: 'output' });
+    expect(instance.getSnapshot().run?.labels).toContain('private-user');
+    modelRoundTrip(worker, false, {}, history);
+    expect((await run()).at(-1)).toMatchObject({ type: 'output' });
+    expect(instance.getSnapshot().run?.labels).toEqual(['public']);
+    expect(chats()).toHaveLength(2);
+    expect(roots()).toHaveLength(2);
+    for (const span of chats()) {
+      expectNoModelText(span.attributes);
+      expect(span.attributes['gen_ai.usage.input_tokens']).toBe(3);
+    }
+  } finally {
+    await dispose();
+  }
+});
+
+test('withholds model text on a new start when a checkpoint read returns stored history', async () => {
+  const request = vi.fn(async (value: unknown) => ({
+    sessionId: (value as { sessionId: string }).sessionId,
+    id: 'saved-checkpoint',
+    namespace: '',
+    parentId: null,
+    checkpoint: { type: 'bytes', bytes: new TextEncoder().encode('stored history') },
+    metadata: { type: 'bytes', bytes: new Uint8Array() },
+    writes: [],
+    parentWrites: [],
+  }));
+  const { worker, run, chats, dispose } = await traceHarness({
+    checkpoints: { request },
+    runtime: traceText,
+  });
+  try {
+    modelRoundTrip(worker);
+    const handle = worker.handle;
+    let start: BridgeMessage | undefined;
+    worker.handle = (message) => {
+      if (message.kind === 'request' && message.op === 'run') {
+        start = message;
+        worker.emit({
+          v: BRIDGE_VERSION,
+          kind: 'request',
+          id: `${message.id}/checkpoint`,
+          op: 'checkpoint',
+          payload: {
+            op: 'get',
+            sessionId: (message.payload as { threadId: string }).threadId,
+            namespace: '',
+          },
+        });
+      } else if (message.kind === 'response' && message.op === 'checkpoint' && message.ok && start)
+        handle?.(start);
+      else handle?.(message);
+    };
+    expect((await run()).at(-1)).toMatchObject({ type: 'output' });
+    expect(request).toHaveBeenCalledOnce();
+    expect(chats()).toHaveLength(1);
+    expectNoModelText(chats()[0]?.attributes);
+    expect(chats()[0]?.attributes['gen_ai.usage.input_tokens']).toBe(3);
+  } finally {
+    await dispose();
+  }
+});
+
+test.each(['submitted', 'restored'] as const)(
+  'uses the resumed segment root and withholds %s model text',
+  async (source) => {
+    const { worker, instance, chats, roots, dispose } = await traceHarness({ runtime: traceText });
+    const pending = { interrupts: [{ id: 'pending-id', value: interactionRequest }] };
+    modelRoundTrip(worker);
+    const handle = worker.handle;
+    let start: Extract<BridgeMessage, { kind: 'request' }> | undefined;
+    worker.handle = (message) => {
+      if (message.kind === 'request' && message.op === 'run') start = message;
+      if (message.kind === 'response' && message.op === 'model' && message.ok && start) {
+        if ((start.payload as { resume?: unknown }).resume === undefined) {
+          worker.pendingData = pending;
+          worker.emit(success(start, { interrupted: true }, 'result'));
+          return;
+        }
+        worker.pendingData = { interrupts: [] };
+      }
+      handle?.(message);
+    };
+    try {
+      if (source === 'restored') worker.pendingData = pending;
+      const started =
+        source === 'restored'
+          ? await instance.restore()
+          : await instance.start({ question: 'capital' });
+      if (started === undefined) throw new Error('The fixture did not restore.');
+      const { runId } = started;
+      let interaction: Extract<RunEvent, { type: 'interaction' }>['interaction'] | undefined;
+      for await (const event of instance.events(runId))
+        if (event.type === 'interaction') {
+          interaction = event.interaction;
+          break;
+        }
+      if (interaction === undefined) throw new Error('The fixture did not pause.');
+      expect(
+        await instance.dispatch({
+          ...interaction,
+          instanceId: instance.instanceId,
+          runId,
+          action: 'submit',
+          payload: source === 'submitted' ? 'private submission' : true,
+        }),
+      ).toMatchObject({ status: 'accepted' });
+      expect((await collect(instance.events(runId))).at(-1)).toMatchObject({ type: 'output' });
+      const expected = source === 'submitted' ? 2 : 1;
+      expect(chats()).toHaveLength(expected);
+      expect(roots()).toHaveLength(expected);
+      for (const [index, span] of chats().entries()) {
+        expect(span.parentSpanContext?.spanId).toBe(roots()[index]?.spanContext().spanId);
+        expect(span.attributes['galaxie.step.status']).toBe('ok');
+      }
+      expectNoModelText(chats().at(-1)?.attributes);
+      if (source === 'submitted') {
+        expect(roots()[0]?.attributes['galaxie.run.status']).toBe('waiting_input');
+        expect(chats()[0]?.attributes).toHaveProperty(['gen_ai.input.messages']);
+      }
+    } finally {
+      await dispose();
+    }
+  },
+);
 
 test('source preparation cancels a pending download when another source is unavailable', async () => {
   const workers: FixtureWorker[] = [];
