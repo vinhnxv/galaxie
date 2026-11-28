@@ -119,6 +119,8 @@ a try/catch retry loop, even for a single question and even if the catch rethrow
 the pause. A retry can drop a new reject and apply an old approval.
 See [retry limits](../../packages/adapter-langgraph/README.md#keep-retries-out-of-asking-tasks).
 
+Keep asking nodes, and every parent node that contains them as a subgraph, uncached, even for a single question. A shared cache can reuse an earlier session's answer without publishing the question. [D13](../../spikes/replay-request-digest/README.md#probe-results) measured a directly asking node; the spike did not measure a cached parent node. See [Keep asking nodes uncached](../../packages/adapter-langgraph/README.md#keep-asking-nodes-uncached).
+
 The [author-side check](../../packages/adapter-langgraph/README.md#replay-binding-and-the-author-side-check)
 refuses a changed question ID before use at participating calls. Changed content
 under the same ID still receives the old answer. A skipped question can silently

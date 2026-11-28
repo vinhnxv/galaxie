@@ -26,7 +26,7 @@
     "restoredPendingIdOrdinal": 0,
     "restoredPendingContentOrdinal": "last",
     "freshDispatchError": "duplicate",
-    "lastOrdinalDispatchError": "stale",
+    "lastOrdinalDispatchError": "duplicate",
     "lastInboxEntryAfterRestore": "consumed",
     "adapterCandidatesReturnedAnswerToNodeAtChangedRequest": false,
     "authorReceivedAnswerInNodeAtChangedRequest": true,

@@ -294,6 +294,8 @@ a gate before work, not the after-node shape. Continue and reject survive reload
 with memory checkpoints on Node/Chromium and reopened IndexedDB in Chromium;
 a completed reject restores no pending interaction.
 
+Keep gate nodes and their parent nodes uncached; see [Keep asking nodes uncached](#keep-asking-nodes-uncached).
+
 A gate's `continue` is never a write approval. Writes still require
 `approval: 'confirm'` and host confirmation coverage. See the
 [gate and refusal evidence](../../tests/conformance/README.md#static-breakpoint-refusal-and-gate-replacement).
@@ -333,6 +335,8 @@ Several requests in one task are supported only when all of these conditions hol
 Other repeated-request shapes are unsupported. The adapter can let one run and
 apply an answer to a question the person never saw. Use a dedicated sequential
 node to ask questions.
+
+The repeated-request graphs measured here hold only the asking node between `START` and `END`. Other nodes running in the same superstep as the asking node are unmeasured.
 
 The host sees one pending question at a time. The first interaction keeps its raw
 engine ID. Later questions use `<raw>:1`, `<raw>:2`, and so on, counting only that
@@ -382,7 +386,10 @@ and `ToolNode` probes, changing completion order on replay moved an approval to 
 unshown question. The stable-order controls kept both answers with their displayed
 questions. Parallel runnables were unmeasured separately.
 
-Keep asking nodes uncached, even for a single question. In [D13](../../spikes/replay-request-digest/README.md#probe-results),
+### Keep asking nodes uncached
+
+Keep asking nodes, and every parent node that contains them as a subgraph, uncached, even for a single question. A shared cache can reuse an earlier session's answer without publishing the question. D13 measured a directly asking node; the spike did not measure a cached parent node.
+In [D13](../../spikes/replay-request-digest/README.md#probe-results),
 an `InMemoryCache` shared across sessions reused earlier answers for the same node
 input. With either a node `cachePolicy` or one inherited from `setNodeDefaults`,
 the second session executed no asking node and published no question. The no-cache

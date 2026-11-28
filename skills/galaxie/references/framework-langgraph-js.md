@@ -32,6 +32,8 @@ a try/catch retry loop, even for a single question and even if the catch rethrow
 the pause. A retry can drop a new reject and apply an old approval.
 See [retry limits](https://github.com/vinhnxv/galaxie/blob/main/packages/adapter-langgraph/README.md#keep-retries-out-of-asking-tasks).
 
+Keep asking nodes, and every parent node that contains them as a subgraph, uncached, even for a single question. A shared cache can reuse an earlier session's answer without publishing the question. [D13](https://github.com/vinhnxv/galaxie/blob/main/spikes/replay-request-digest/README.md#probe-results) measured a directly asking node; the spike did not measure a cached parent node. See [Keep asking nodes uncached](https://github.com/vinhnxv/galaxie/blob/main/packages/adapter-langgraph/README.md#keep-asking-nodes-uncached).
+
 Answers are unbound to the displayed request. On replay, a changed question at
 the same call position receives the old answer. Keep question construction deterministic.
 See [replay binding and the author-side check](https://github.com/vinhnxv/galaxie/blob/main/packages/adapter-langgraph/README.md#replay-binding-and-the-author-side-check).

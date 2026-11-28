@@ -267,6 +267,13 @@ test.each(modes)(
         expect(
           await reopened.instance.dispatch({
             ...sent,
+            instanceId: reopened.instance.instanceId,
+            runId: reopened.getRun()!.runId,
+          }),
+        ).toMatchObject({ error: { code: 'duplicate' } });
+        expect(
+          await reopened.instance.dispatch({
+            ...sent,
             ...wrongPending,
             instanceId: reopened.instance.instanceId,
             runId: reopened.getRun()!.runId,
