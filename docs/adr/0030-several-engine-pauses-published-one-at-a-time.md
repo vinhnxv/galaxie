@@ -78,7 +78,7 @@ The implementation follow-up must add Node and Chromium conformance cases with n
 ### Shipped implementation evidence (2026-11-14)
 
 The adapter now implements the measured top-level four-field repeated-request
-mapping under the [adapter retry limits](../../packages/adapter-langgraph/README.md#keep-retries-out-of-asking-tasks).
+mapping for the [supported sequential shape](../../packages/adapter-langgraph/README.md#several-requests-in-one-node).
 It required no core contract change.
 The earlier "implementation pending" statements describe the state at acceptance.
 The [conformance evidence](../../tests/conformance/README.md#several-requests-in-one-node)
@@ -105,16 +105,22 @@ both delivered an earlier answer to a changed question. The envelope prototype
 changed raw `interrupt()` answers and sent binding text to the restored-data hook.
 The sidecar prototype lost bindings across restore, including on a null-input
 retry. All three candidates, including the author-side check, could restore a
-later question under the first ID after refusing the first replayed answer. A
-plain error at the same point also reproduced the [wrong-ID restore](../../packages/adapter-langgraph/README.md#restoring-after-an-error).
+later question under the first ID after refusing the first replayed answer.
+Dispatch returned `duplicate`. A plain error at the same point also reproduced
+the [wrong-ID restore](../../packages/adapter-langgraph/README.md#restoring-after-an-error).
 
-Question calls must not be re-invoked within a task outside normal resume replay.
-An effective `retryPolicy` permits at most one question and can still re-interrupt
-with `unsupported` after an error following the replayed answer. See the
-[adapter retry limits](../../packages/adapter-langgraph/README.md#keep-retries-out-of-asking-tasks).
+Several requests are supported only in the [sequential, deterministic shape](../../packages/adapter-langgraph/README.md#several-requests-in-one-node).
+In-task retries, swallowed pauses and concurrent asks can apply answers to
+unshown questions. An effective `retryPolicy` allows at most one question and
+can still re-interrupt with `unsupported` after an error following the replayed
+answer. Put retried work in a later node.
 
 The [author-side check](../../packages/adapter-langgraph/README.md#replay-binding-and-the-author-side-check)
 refuses a changed question ID before use at participating calls. Changed content
-under the same ID still receives the old answer. No request binding ships.
+under the same ID still receives the old answer. A skipped question can silently
+discard a reject, a raw call receives the unchecked submission, and a caught
+refusal, including default `ToolNode` error handling, can let work continue.
+Only a capability bound with `approval: 'confirm'` gates its write regardless
+of replay. No request binding ships.
 [ADR-0034](0034-surfaces-in-multi-pause-sets-and-later-ordinals.md)
 is Proposed and records the verification needed to revisit Q3.

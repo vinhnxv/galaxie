@@ -101,8 +101,48 @@
       "checkedMatchingQuestionId": true,
       "status": "succeeded"
     },
-    "fallbackTakenAfterError": "unmeasured",
     "authorLimit": "Question calls must not be invoked again within one task outside normal resume replay. An effective retryPolicy allows at most one question. Put retried work in a later node."
+  },
+  "sidecarReopenBetweenAnswers": {
+    "modes": ["sync", "async", "exit"],
+    "firstChangedToMatchSecond": { "earlierAnswerDelivered": true, "status": "succeeded" },
+    "firstChangedToMatchNeither": { "earlierAnswerDelivered": false, "error": "unsupported" }
+  },
+  "concurrentAsking": {
+    "modes": ["sync", "async", "exit"],
+    "mechanisms": ["Promise.all", "ToolNode"],
+    "orderReversed": {
+      "shownQuestions": ["B", "B"],
+      "receivedApprovals": ["A"],
+      "receivedRejects": ["B"],
+      "status": "succeeded"
+    },
+    "stableOrder": {
+      "shownQuestions": ["B", "A"],
+      "receivedApprovals": ["B"],
+      "receivedRejects": ["A"],
+      "status": "succeeded"
+    },
+    "parallelRunnables": "unmeasured"
+  },
+  "swallowedPause": {
+    "modes": ["sync", "async", "exit"],
+    "catchWithDefault": {
+      "shownQuestions": ["B", "B"],
+      "receivedApprovals": ["A"],
+      "receivedRejects": ["B"],
+      "status": "succeeded"
+    },
+    "rethrow": {
+      "shownQuestions": ["A", "B"],
+      "receivedApprovals": ["A"],
+      "receivedRejects": ["B"],
+      "status": "succeeded"
+    },
+    "nonAskingFallback": { "published": false, "output": ["fallback"] },
+    "withoutFallback": { "published": true, "outputMatchesAnswer": true },
+    "fallbackTakenAfterPlainError": "unmeasured",
+    "nodeErrorHandler": "unmeasured"
   },
   "singleQuestionAuthorRefusal": {
     "modes": ["sync", "async", "exit"],

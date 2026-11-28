@@ -26,6 +26,8 @@ Keep all multi-pause sets refused while the parallel-completion ambiguity remain
 
 Keep the engine checkpoint authoritative. If the adapter cannot establish the binding and first-creation proof from public APIs and committed state, retain the current refusal. Surface updates, deletion and recreation at a later ordinal would require separate revision-history evidence. This proposal leaves the one-pending-interaction contract in place.
 
+Limit the investigation to the [supported sequential asking shape](../../packages/adapter-langgraph/README.md#several-requests-in-one-node). No checkpoint signal has been shown that distinguishes a re-invoked question from an ordinary later question. The retry exclusion may be enforceable only as author guidance.
+
 ## Consequences
 
 Current behavior remains in place until first creation can be proved across reload and the host binding establishes ownership of the region. The narrow option keeps later-ordinal updates, deletion and recreation outside the admitted shape. Surface records in multi-pause sets stay refused, so authors keep using a separate node with a new interrupt ID per surface revision. The proposal needs no core contract change.
@@ -37,4 +39,4 @@ Current behavior remains in place until first creation can be proved across relo
 - Restore from an ordinary pause after an earlier surface used or deleted that ID. Reject reuse at revision 1. Also cover a valid restored revision, attempted skip/repeat of its successor, and a different host-issued ID in the same region.
 - Place an earlier private answer in a restored surface URL and place private strings in its non-root components and data model. Verify registration occurs before URL checking and before resumed outbound capability calls. Preserve the catalog, payload, action, label and URL controls of [ADR-0012](0012-security-baseline.md) and ADR-0027.
 - Establish that changed questions cannot silently receive old decisions in the admitted shape, including when the re-executed node changes the full materialized record. Use the [replay binding spike](../../spikes/replay-request-digest/README.md) as the baseline.
-- Exercise the [retry exclusion](../../packages/adapter-langgraph/README.md#keep-retries-out-of-asking-tasks). A task with an effective `retryPolicy` or a wrapper or loop that re-invokes its questions must stay outside the later-ordinal admission. Check the answer-shift cases from D8 and D9.
+- Exercise the [supported sequential shape](../../packages/adapter-langgraph/README.md#several-requests-in-one-node) and the retry, answer-shift and swallowed-pause cases from D8 through D12. Establish which exclusions, including retries, can be verified from committed state and which depend on author guidance.

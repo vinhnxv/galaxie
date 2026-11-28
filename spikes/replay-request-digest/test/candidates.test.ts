@@ -340,6 +340,30 @@ test.each([
   },
 );
 
+test.each(modes)('D12: a non-asking fallback can swallow a pause (%s)', async (mode) => {
+  for (const withFallback of [false, true]) {
+    const graph = await fixture(mode, ({ helper }) => {
+      const ask = RunnableLambda.from<unknown, unknown[], LangGraphRunnableConfig>((_, config) => [
+        helper(question('only'), config),
+      ]);
+      const runner = withFallback
+        ? ask.withFallbacks({ fallbacks: [RunnableLambda.from(() => ['fallback'])] })
+        : ask;
+      return (config) => runner.invoke({}, config);
+    });
+    const events = await graph.start();
+    if (withFallback) {
+      expect(events.filter((event) => event.type === 'interaction')).toEqual([]);
+      expect(events.at(-1)).toMatchObject(output(['fallback']));
+      expect(await graph.pending()).toBeUndefined();
+    } else {
+      const pending = (await graph.pending())!;
+      expect(pending.props).toMatchObject({ id: 'only' });
+      expect((await graph.resume(pending.interactionId)).at(-1)).toMatchObject(output([answer]));
+    }
+  }
+});
+
 test.each(modes)('C7: ordinal-zero ID-less request, unchanged and changed (%s)', async (mode) => {
   for (const kind of ['baseline', ...mechanisms] as const) {
     for (const changed of [false, true]) {

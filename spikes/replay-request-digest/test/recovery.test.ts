@@ -8,7 +8,14 @@ import {
   type Submission,
   type UserInteractionEvent,
 } from '@galaxie-ai/core';
-import { isGraphInterrupt, MemorySaver } from '@langchain/langgraph/web';
+import { AIMessage, type ToolMessage } from '@langchain/core/messages';
+import { tool } from '@langchain/core/tools';
+import { ToolNode } from '@langchain/langgraph/prebuilt';
+import {
+  isGraphInterrupt,
+  type LangGraphRunnableConfig,
+  MemorySaver,
+} from '@langchain/langgraph/web';
 import { afterEach, expect, test, vi } from 'vitest';
 import { z } from 'zod';
 import { createLangGraphAdapter } from '../../../packages/adapter-langgraph/src/adapter.js';
@@ -608,6 +615,102 @@ test.each(modes)(
   12000,
 );
 
+test.each(modes)('D10: concurrent request order can move an approval (%s)', async (mode) => {
+  for (const mechanism of ['Promise.all', 'ToolNode'] as const) {
+    for (const flip of [false, true]) {
+      let firstToAsk = 'B';
+      const received: Record<string, Submission> = {};
+      const graph = await setup(mode, 'baseline', ({ helper }) => async (config) => {
+        const gate = Promise.withResolvers<void>();
+        const ask = async (id: string, nodeConfig: LangGraphRunnableConfig) => {
+          if (id === firstToAsk) gate.resolve();
+          else await gate.promise;
+          const response = helper(question(id), nodeConfig);
+          received[id] = response;
+          return response.action;
+        };
+        const ids = ['A', 'B'];
+        if (mechanism === 'Promise.all') return Promise.all(ids.map((id) => ask(id, config)));
+        const askingTool = tool(({ id }, toolConfig) => ask(id, toolConfig!), {
+          name: 'ask',
+          description: 'Ask a scripted question.',
+          schema: z.object({ id: z.string() }),
+        });
+        const node = new ToolNode([askingTool], { handleToolErrors: false });
+        const result = await node.invoke(
+          {
+            messages: [
+              new AIMessage({
+                content: '',
+                tool_calls: ids.map((id) => ({ id, name: 'ask', args: { id } })),
+              }),
+            ],
+          },
+          config,
+        );
+        return result.messages.map((message: ToolMessage) => message.content);
+      });
+      await graph.instance.start({});
+      await graph.status('waiting_input');
+      const firstId = graph.getRun()!.pending!.interactionId;
+      expect(graph.getRun()?.pending?.props).toMatchObject({ id: 'B' });
+      if (flip) firstToAsk = 'A';
+      const approval = { action: 'submit', payload: { choice: 'approve-B' } };
+      await graph.dispatch(approval);
+      await graph.status('waiting_input');
+      expect(received).toEqual({ [flip ? 'A' : 'B']: approval });
+      const nextQuestion = flip ? 'B' : 'A';
+      expect(graph.getRun()?.pending).toMatchObject({
+        interactionId: `${firstId}:1`,
+        props: { id: nextQuestion },
+      });
+      const reject = { action: 'reject', payload: { choice: `reject-${nextQuestion}` } };
+      await graph.dispatch(reject);
+      await graph.status('succeeded');
+      expect(received).toEqual(flip ? { A: approval, B: reject } : { B: approval, A: reject });
+    }
+  }
+});
+
+test.each(modes)(
+  'D11: swallowing a pause shifts the answer and rethrow preserves order (%s)',
+  async (mode) => {
+    for (const rethrow of [false, true]) {
+      const received: { A?: Submission; B?: Submission } = {};
+      const graph = await setup(mode, 'baseline', ({ helper }) => (config) => {
+        let first: Submission;
+        try {
+          first = helper(question('A'), config);
+          received.A = first;
+        } catch (error) {
+          if (rethrow && isGraphInterrupt(error)) throw error;
+          first = { action: 'reject', payload: { choice: 'default' } };
+        }
+        const second = helper(question('B'), config);
+        received.B = second;
+        return [first, second];
+      });
+      await graph.instance.start({});
+      await graph.status('waiting_input');
+      const firstId = graph.getRun()!.pending!.interactionId;
+      const shown = rethrow ? 'A' : 'B';
+      expect(graph.getRun()?.pending?.props).toMatchObject({ id: shown });
+      const approval = { action: 'submit', payload: { choice: `approve-${shown}` } };
+      await graph.dispatch(approval);
+      await graph.status('waiting_input');
+      expect(received).toEqual({ A: approval });
+      expect(graph.getRun()?.pending).toMatchObject({
+        interactionId: `${firstId}:1`,
+        props: { id: 'B' },
+      });
+      const reject = { action: 'reject', payload: { choice: 'reject-B' } };
+      await graph.dispatch(reject);
+      await graph.status('succeeded');
+      expect(received).toEqual({ A: approval, B: reject });
+    }
+  },
+);
+
 test.each(modes)(
   'D3: single committed answer retry uses null and keeps the previous answer (%s)',
   async (mode) => {
@@ -708,7 +811,11 @@ test('D5: a committed binding reaches the shipped restored-data hook', async () 
 test.each(modes)(
   'D6: reopening between answers loses the sidecar for the committed answer (%s)',
   async (mode) => {
-    for (const kind of mechanisms) {
+    const cases = [
+      ...mechanisms.map((kind) => ({ kind, changed: 'second' })),
+      { kind: 'sidecar', changed: 'neither' } as const,
+    ];
+    for (const { kind, changed } of cases) {
       let first = 'first';
       const seen: Array<{ id: string; response: Submission }> = [];
       const build: BuildNode =
@@ -737,18 +844,19 @@ test.each(modes)(
         }),
       ).toBe('accepted');
       await original.runtime.dispose();
-      // The changed first question matches the second request. The reloaded sidecar
-      // sees only the current pause, so its next binding is shifted to ordinal zero.
-      first = 'second';
+      // Only the current pause is available to the reloaded sidecar. Changing the
+      // first question to match neither request checks that a comparison still runs.
+      first = changed;
       const reopened = await setup(mode, kind, build, original);
       expect(await reopened.instance.restore()).toBeDefined();
-      await reopened.status(kind === 'sidecar' ? 'succeeded' : 'failed');
+      const accepted = kind === 'sidecar' && changed === 'second';
+      await reopened.status(accepted ? 'succeeded' : 'failed');
       const firstAnswer = responseFor(kind, 'first');
       expect(seen).toEqual([
         { id: 'first', response: firstAnswer },
-        ...(kind === 'sidecar' ? [{ id: 'second', response: firstAnswer }] : []),
+        ...(accepted ? [{ id: 'second', response: firstAnswer }] : []),
       ]);
-      expect(reopened.getRun()?.error?.code).toBe(kind === 'sidecar' ? undefined : 'unsupported');
+      expect(reopened.getRun()?.error?.code).toBe(accepted ? undefined : 'unsupported');
     }
   },
 );

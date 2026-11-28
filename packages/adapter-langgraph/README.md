@@ -236,7 +236,8 @@ writes.
 
 With recovery, the forwarded full checkpoint namespace and deterministic
 per-task call order preserve write receipts across resume, including concurrent
-`ToolNode` calls. Without recovery, writes can repeat. Custom tools outside this
+`ToolNode` calls. Ask questions in a [dedicated sequential node](#several-requests-in-one-node).
+Without recovery, writes can repeat. Custom tools outside this
 helper do not get its write-offering check; see the
 [documented limits](../../docs/unsupported.md#execution-and-langgraph). Raw graph
 streams and checkpoints can contain arguments and tool results and must not be
@@ -314,9 +315,20 @@ and existing four-field checkpoints are unchanged.
 
 ## Several requests in one node
 
-A top-level node can call `requestInteraction(request, config)` several times with
-strict, ID-bearing four-field requests when it has no `retryPolicy` and
-[no retry can re-enter those calls](#keep-retries-out-of-asking-tasks).
+Several requests in one task are supported only when all of these conditions hold:
+
+- One top-level node with no effective `retryPolicy` calls
+  `requestInteraction(request, config)` with strict, ID-bearing four-field requests.
+- It calls them one after another, in the same order and with the same question
+  content on every execution of the task, including replay after reload.
+- The calls run without any surrounding logic that swallows the thrown pause,
+  retries or re-invokes the calls, replaces them with a fallback, handles a node
+  error and continues, or runs the calls concurrently.
+
+Other repeated-request shapes are unsupported. The adapter can let one run and
+apply an answer to a question the person never saw. Use a dedicated sequential
+node to ask questions.
+
 The host sees one pending question at a time. The first interaction keeps its raw
 engine ID. Later questions use `<raw>:1`, `<raw>:2`, and so on, counting only that
 task's committed resume values. Repeated reads and restore derive the same ID
@@ -348,6 +360,23 @@ repeating node, real models and the Python driver remain unmeasured. See the
 [native Node, galaxie Node and Chromium evidence](../../tests/conformance/README.md#several-requests-in-one-node),
 including all three durability modes and reopened IndexedDB at both pauses.
 
+### Let the pause reach LangGraph
+
+A pause is a thrown `GraphInterrupt`. In any catch around a question, rethrow the
+error when `isGraphInterrupt(error)` is true. In the [spike](../../spikes/replay-request-digest/README.md#probe-results),
+a catch that used a default reject swallowed the first pause. The second question
+was shown twice, and its approval reached the first question. The rethrow control
+published both questions in order. Keep `withFallbacks()` off asking nodes and
+question calls. The tested non-asking fallback caught the pause and completed
+without showing the question. A fallback taken after a plain error is unmeasured.
+A per-node `errorHandler` on an asking node is unsupported here and unmeasured.
+
+Keep asking calls out of `Promise.all`, parallel runnables, and a `ToolNode` that
+executes more than one asking tool call from the same message. In the `Promise.all`
+and `ToolNode` probes, changing completion order on replay moved an approval to an
+unshown question. The stable-order controls kept both answers with their displayed
+questions. Parallel runnables were unmeasured separately.
+
 ### Keep retries out of asking tasks
 
 Question calls must not be invoked again within one task outside LangGraph's
@@ -364,8 +393,7 @@ task's interrupt counter and delivered the second answer to the first question.
 `withRetry()` retried the interrupt itself, so the first question appeared twice
 and the second received an answer without being shown. With one question, both the
 loop and `withRetry()` dropped a new reject and applied the old approval even with
-the author-side ID check. A fallback taken after an error (`withFallbacks`) is
-unmeasured.
+the author-side ID check.
 
 Even with one question, a `retryPolicy` cannot recover from the tested error
 immediately after the answer is replayed. The second attempt pauses again and the
@@ -376,8 +404,9 @@ accepted answer and succeeded after that transient error cleared.
 
 For an otherwise admissible ID-bearing pause, an errored task with zero or one
 saved resume value keeps the bare ID. A pending read fails `unsupported` with
-two or more saved values. Retrying a saved answer sends `null` input, and a further
-interrupt in that retry ends `unsupported` because its identity is ambiguous.
+two or more saved values. Retrying a saved answer sends `null` input without
+appending another resume value. A further interrupt in that retry ends
+`unsupported` because its identity is ambiguous.
 
 An error before all earlier answers have replayed can shorten the saved list.
 Throwing a plain error immediately after the first replayed answer on the last
@@ -430,7 +459,7 @@ publication. With recovery, the raw-request answer remains accepted; restore
 retries and fails again. After a second ID-less call in one node is refused, restore fails
 with `executor_error`, leaving the accepted entry intact. Replace these forms with
 `requestInteraction` with complete node config. Several top-level ID-bearing requests
-follow the [retry limits above](#keep-retries-out-of-asking-tasks). The [pause-time discriminator spike](../../spikes/langgraph-nodeinterrupt-pause-time/README.md) records **alternative**: P7/P8 break strict parsing or stream parity, P9/P10 lose restore signals, and P12 verifies the complete-config `requestInteraction` replacement; its NodeInterrupt/raw GraphInterrupt outcome is unchanged.
+follow the [supported shape above](#several-requests-in-one-node). The [pause-time discriminator spike](../../spikes/langgraph-nodeinterrupt-pause-time/README.md) records **alternative**: P7/P8 break strict parsing or stream parity, P9/P10 lose restore signals, and P12 verifies the complete-config `requestInteraction` replacement; its NodeInterrupt/raw GraphInterrupt outcome is unchanged.
 
 Every resume value in the latest checkpoint's pending writes is registered through
 `registerRestoredData` before an ID-less pending read returns or resume starts.

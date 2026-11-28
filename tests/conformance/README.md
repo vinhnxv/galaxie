@@ -946,8 +946,9 @@ pnpm exec vitest run --project 'browser (chromium)' tests/conformance/idless.tes
 
 ## Several requests in one node
 
-This coverage uses top-level nodes with no `retryPolicy` or in-task re-invocation
-of question calls. See the [adapter retry limits](../../packages/adapter-langgraph/README.md#keep-retries-out-of-asking-tasks).
+This coverage uses the [supported sequential, deterministic shape](../../packages/adapter-langgraph/README.md#several-requests-in-one-node)
+in top-level nodes. The [replay spike](../../spikes/replay-request-digest/README.md#probe-results)
+records retry, concurrent asking and swallowed-pause counterexamples.
 
 The separate [`interrupt-twice` registry](cases/interrupt-twice.ts) leaves the
 original twelve cases, Python port and compatibility matrix unchanged.

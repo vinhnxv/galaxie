@@ -54,10 +54,9 @@ Recorded on 2026-11-10, Node.js 24.15.0 and pnpm 11.21.0. Native and LangGraph/c
 
 At the time of this spike, **supported meant design proven, implementation pending**,
 and both shapes were unsupported in the shipped adapter. The subsequent
-[top-level repeated-request implementation](../../packages/adapter-langgraph/README.md#several-requests-in-one-node)
-ships the Accepted ADR-0030 design for nodes without a `retryPolicy` or in-task
-re-invocation of question calls, with independent Node and Chromium conformance
-and reload evidence. See the [adapter retry limits](../../packages/adapter-langgraph/README.md#keep-retries-out-of-asking-tasks).
+implementation ships the Accepted ADR-0030 design for the
+[sequential, deterministic shape](../../packages/adapter-langgraph/README.md#several-requests-in-one-node),
+with independent Node and Chromium conformance and reload evidence.
 Parallel interrupts remain refused. This spike itself adds no
 conformance case, golden or compatibility-matrix entry.
 [ADR-0030 (Accepted)](../../docs/adr/0030-several-engine-pauses-published-one-at-a-time.md)
