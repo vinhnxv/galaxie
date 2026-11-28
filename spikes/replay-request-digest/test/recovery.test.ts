@@ -24,6 +24,7 @@ import {
   type Mode,
   modes,
   question,
+  type RetryShape,
   reopenSaver,
 } from '../src/fixture.js';
 
@@ -49,7 +50,7 @@ async function setup(
   kind: Mechanism,
   build: (ask: AskSites, host: LangGraphHost) => ReturnType<BuildNode>,
   previous?: { saver: MemorySaver; recovery: MemoryRecoveryStore; sessionId: SessionId },
-  retry = false,
+  retry?: RetryShape,
 ) {
   const saver = previous === undefined ? new MemorySaver() : reopenSaver(previous.saver);
   const recovery = previous?.recovery ?? new MemoryRecoveryStore();
@@ -116,7 +117,8 @@ async function setup(
     inputs,
     getRun,
     peek: () => peek?.(),
-    status: (status: string) => vi.waitFor(() => expect(getRun()?.status).toBe(status)),
+    status: (status: string) =>
+      vi.waitFor(() => expect(getRun()?.status).toBe(status), retry === 'runnable' ? 4000 : 1000),
     async dispatch(submission: Submission): Promise<UserInteractionEvent> {
       const run = getRun()!;
       const event = {
@@ -348,9 +350,11 @@ test.each(modes)(
   'D8: a node retry shifts a later answer into the first question (%s)',
   async (mode) => {
     for (const [kind, retry] of [
-      ['baseline', true],
-      ['baseline', false],
-      ['author', true],
+      ['baseline', 'node'],
+      ['baseline', 'defaults'],
+      ['baseline', 'compiled'],
+      ['baseline', undefined],
+      ['author', 'node'],
     ] as const) {
       let transient = false;
       const acted: Submission[] = [];
@@ -422,6 +426,186 @@ test.each(modes)(
       }
     }
   },
+);
+
+test.each(modes)('D8 control: a node retry re-interrupts with one question (%s)', async (mode) => {
+  let transient = false;
+  let attempts = 0;
+  const acted: Submission[] = [];
+  const build: BuildNode =
+    ({ helper }) =>
+    (config) => {
+      attempts += 1;
+      const response = helper(question('only'), config);
+      if (transient) {
+        transient = false;
+        throw new Error('Scripted transient replay error.');
+      }
+      acted.push(response);
+      return [response];
+    };
+  const original = await setup(mode, 'baseline', build, undefined, 'node');
+  await original.instance.start({});
+  await original.status('waiting_input');
+  attempts = 0;
+  transient = true;
+  await original.dispatch(answer);
+  await original.status('failed');
+  expect(attempts).toBe(2);
+  expect(original.getRun()?.error?.code).toBe('unsupported');
+  expect(original.getRun()?.pending).toBeUndefined();
+  expect(acted).toEqual([]);
+  expect(await original.recovery.submissions(original.sessionId)).toMatchObject([
+    { status: 'accepted' },
+  ]);
+  await original.runtime.dispose();
+
+  const reopened = await setup(mode, 'baseline', build, original, 'node');
+  expect(await reopened.instance.restore()).toBeDefined();
+  await reopened.status('succeeded');
+  expect(acted).toEqual([answer]);
+  expect(await reopened.recovery.submissions(reopened.sessionId)).toMatchObject([
+    { status: 'consumed' },
+  ]);
+});
+
+test.each(modes)('D9: two questions in a try/catch retry loop shift answers (%s)', async (mode) => {
+  let transient = false;
+  let finalResume = false;
+  const acted: Submission[] = [];
+  const graph = await setup(mode, 'baseline', ({ helper }) => (config) => {
+    const ask = () => {
+      const first = helper(question('first'), config);
+      if (transient) {
+        transient = false;
+        throw new Error('Scripted transient replay error.');
+      }
+      if (finalResume) acted.push(first);
+      return [first, helper(question('second'), config)];
+    };
+    try {
+      return ask();
+    } catch (error) {
+      if (isGraphInterrupt(error)) throw error;
+      return ask();
+    }
+  });
+  await graph.instance.start({});
+  await graph.status('waiting_input');
+  const firstId = graph.getRun()!.pending!.interactionId;
+  await graph.dispatch({ action: 'reject', payload: { choice: 'first-no' } });
+  await graph.status('waiting_input');
+  expect(graph.getRun()?.pending).toMatchObject({
+    interactionId: `${firstId}:1`,
+    props: { id: 'second' },
+  });
+  transient = true;
+  finalResume = true;
+  const laterAnswer = { action: 'submit', payload: { choice: 'second-yes' } };
+  await graph.dispatch(laterAnswer);
+  await graph.status('waiting_input');
+  expect(acted).toEqual([laterAnswer]);
+  expect(graph.getRun()?.pending).toMatchObject({
+    interactionId: `${firstId}:2`,
+    props: { id: 'second' },
+  });
+});
+
+test.each(modes)(
+  'D9: withRetry can replace the second question without a plain error (%s)',
+  async (mode) => {
+    const delivered: Array<{ id: string; response: Submission }> = [];
+    const graph = await setup(
+      mode,
+      'baseline',
+      ({ helper }) =>
+        (config) =>
+          ['first', 'second'].map((id) => {
+            const response = helper(question(id), config);
+            delivered.push({ id, response });
+            return response;
+          }),
+      undefined,
+      'runnable',
+    );
+    await graph.instance.start({});
+    await graph.status('waiting_input');
+    const firstId = graph.getRun()!.pending!.interactionId;
+    expect(graph.getRun()?.pending?.props).toMatchObject({ id: 'first' });
+    const firstAnswer = { action: 'submit', payload: { choice: 'first-yes' } };
+    await graph.dispatch(firstAnswer);
+    await graph.status('waiting_input');
+    expect(graph.getRun()?.pending).toMatchObject({
+      interactionId: `${firstId}:1`,
+      props: { id: 'first' },
+    });
+    delivered.length = 0;
+    const secondAnswer = { action: 'submit', payload: { choice: 'first-yes-again' } };
+    await graph.dispatch(secondAnswer);
+    await graph.status('succeeded');
+    expect(delivered).toEqual([
+      { id: 'first', response: firstAnswer },
+      { id: 'second', response: secondAnswer },
+    ]);
+  },
+  12000,
+);
+
+test.each(modes)(
+  'D9: retrying one question drops a new reject, even with the ID check (%s)',
+  async (mode) => {
+    for (const retry of ['manual', 'runnable'] as const) {
+      let transient = true;
+      const acted: Submission[] = [];
+      const replayed: Submission[] = [];
+      const graph = await setup(
+        mode,
+        'author',
+        ({ helper }) =>
+          (config) => {
+            const ask = () => {
+              const request = question('only');
+              const response = helper(
+                { ...request, props: { ...request.props, questionId: 'only' } },
+                config,
+              );
+              authoredAnswer(response, 'only');
+              replayed.push(response);
+              if (transient) {
+                transient = false;
+                throw new Error('Scripted transient replay error.');
+              }
+              acted.push(response);
+              return [response];
+            };
+            if (retry === 'runnable') return ask();
+            try {
+              return ask();
+            } catch (error) {
+              if (isGraphInterrupt(error)) throw error;
+              return ask();
+            }
+          },
+        undefined,
+        retry === 'runnable' ? 'runnable' : undefined,
+      );
+      await graph.instance.start({});
+      await graph.status('waiting_input');
+      const firstId = graph.getRun()!.pending!.interactionId;
+      const approval = responseFor('author', 'only');
+      await graph.dispatch(approval);
+      await graph.status('waiting_input');
+      expect(graph.getRun()?.pending).toMatchObject({
+        interactionId: `${firstId}:1`,
+        props: { id: 'only', questionId: 'only' },
+      });
+      await graph.dispatch({ action: 'reject', payload: { questionId: 'only', choice: 'no' } });
+      await graph.status('succeeded');
+      expect(replayed).toEqual([approval, approval]);
+      expect(acted).toEqual([approval]);
+    }
+  },
+  12000,
 );
 
 test.each(modes)(
@@ -595,7 +779,7 @@ test.each(modes)(
         expect(await previous.recovery.submissions(previous.sessionId)).toMatchObject([
           { status: 'accepted' },
         ]);
-        await previous.runtime.dispose();
+        if (kind !== 'author' || previous !== original) await previous.runtime.dispose();
         const reopened = await setup(mode, kind, build, previous);
         expect(await reopened.instance.restore()).toBeDefined();
         await reopened.status(kind === 'sidecar' ? 'succeeded' : 'failed');
@@ -608,6 +792,19 @@ test.each(modes)(
       expect(await previous.recovery.submissions(previous.sessionId)).toMatchObject([
         { status: kind === 'sidecar' ? 'consumed' : 'accepted' },
       ]);
+      if (kind === 'author') {
+        await expect(previous.instance.start({})).rejects.toMatchObject({ code: 'invalid' });
+        const fresh = await setup(mode, kind, build);
+        expect(fresh.sessionId).not.toBe(original.sessionId);
+        for (const starting of [original, fresh]) {
+          await starting.instance.start({});
+          await starting.status('waiting_input');
+          expect(starting.getRun()?.pending?.props).toMatchObject({ id: 'after' });
+          await starting.dispatch(responseFor(kind, 'after'));
+          await starting.status('succeeded');
+        }
+        expect(seen).toEqual(['after', 'after']);
+      }
     }
   },
 );

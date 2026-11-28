@@ -18,9 +18,10 @@ For capability calls pass node config and keep call order deterministic for
 recovery. Put side effects after interrupts. Ask questions before fan-out or
 serialize interrupting branches: parallel interrupts remain refused. Use explicit
 `requestInteraction` gates instead of compiled static breakpoints; raw
-`NodeInterrupt`/`GraphInterrupt` is not a supported resume replacement. Several
-strict four-field requests in one top-level node publish one at a time; repeated
+`NodeInterrupt`/`GraphInterrupt` is not a supported resume replacement. Repeated
 child-graph pauses, later-ordinal surfaces and repeated ID-less requests remain
-refused. See the
-[adapter guidance](https://github.com/vinhnxv/galaxie/blob/main/packages/adapter-langgraph/AGENTS.md)
-and [request limits](https://github.com/vinhnxv/galaxie/blob/main/packages/adapter-langgraph/README.md#several-requests-in-one-node).
+refused. See the [adapter guidance](https://github.com/vinhnxv/galaxie/blob/main/packages/adapter-langgraph/AGENTS.md).
+
+Several strict four-field requests in one top-level node publish one at a time
+only without a `retryPolicy` or in-task re-invocation. Keep retried work in a later
+node, even when asking just one question. See the [retry limits](https://github.com/vinhnxv/galaxie/blob/main/packages/adapter-langgraph/README.md#keep-retries-out-of-asking-tasks).

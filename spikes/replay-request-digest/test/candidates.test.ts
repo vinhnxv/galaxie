@@ -129,10 +129,12 @@ function streams(events: ExecutorEvent[]): unknown {
 }
 
 test.each(modes)('C3: helper and raw stream and answer parity (%s)', async (mode) => {
+  const startStreams: Array<ReturnType<typeof streams>> = [];
   for (const site of ['helper', 'raw'] as const) {
     const build: BuildNode = (ask) => (config) => [ask[site](question('same-value'), config)];
     const baseline = await fixture(mode, build);
     const baselineStart = await baseline.start();
+    startStreams.push(streams(baselineStart));
     const baselineResult = await baseline.resume((await baseline.pending())!.interactionId);
     for (const kind of ['envelope', 'sidecar'] as const) {
       const graph = await fixture(mode, build, undefined, adapterCandidate(kind));
@@ -149,6 +151,7 @@ test.each(modes)('C3: helper and raw stream and answer parity (%s)', async (mode
       }
     }
   }
+  expect(startStreams[0]).toEqual(startStreams[1]);
 });
 
 test('C10: changed props with the same author ID receive the old answer', async () => {

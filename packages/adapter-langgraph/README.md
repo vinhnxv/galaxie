@@ -314,13 +314,14 @@ and existing four-field checkpoints are unchanged.
 
 ## Several requests in one node
 
-A top-level node without a `retryPolicy` can call `requestInteraction(request, config)`
-several times with strict, ID-bearing four-field requests. The host sees one pending
-question at a time. The first interaction keeps its raw engine ID. Later questions
-use `<raw>:1`, `<raw>:2`, and so on, counting only that task's committed resume
-values. Repeated reads and restore derive the same ID from the checkpoint. The
-adapter checks the submitted ID against the current pending question, then resumes
-LangGraph under the raw engine key.
+A top-level node can call `requestInteraction(request, config)` several times with
+strict, ID-bearing four-field requests when it has no `retryPolicy` and
+[no retry can re-enter those calls](#keep-retries-out-of-asking-tasks).
+The host sees one pending question at a time. The first interaction keeps its raw
+engine ID. Later questions use `<raw>:1`, `<raw>:2`, and so on, counting only that
+task's committed resume values. Repeated reads and restore derive the same ID
+from the checkpoint. The adapter checks the submitted ID against the current
+pending question, then resumes LangGraph under the raw engine key.
 Forged or already-answered IDs fail with the fixed `unsupported` error before node
 execution. Hosts must answer `snapshot.run.pending`, not infer answerable IDs from
 raw stream updates, which retain their native IDs and payloads.
@@ -334,32 +335,11 @@ interrupts or in a completed node. Keep question construction deterministic acro
 re-execution and reload. Cancelling mid-sequence can leave earlier answers applied.
 See [replay binding and the author-side check](#replay-binding-and-the-author-side-check).
 
-A node with a `retryPolicy` must ask at most one question. Deterministic questions
-are insufficient because LangGraph continues the interrupt counter on the next
-attempt. In the [scripted retry probe](../../spikes/replay-request-digest/README.md#probe-results),
-a transient error after the first replayed answer made the retry receive and act on
-the second answer at the first question, then publish the second question again at ordinal 2.
-
 Every committed resume value in the latest checkpoint's pending writes is passed
 to `registerRestoredData` before pending publication or replay. Reads with saved
 values fail `unsupported` without that hook. A completed task's stale interrupt is
 refused rather than published as another question. Earlier answers already folded
 into graph state remain outside this adapter's registration scope.
-
-When an error is raised after all committed answers have replayed, the adapter
-keeps the bare ID for a task with zero or one saved answer and refuses a pending
-read with `unsupported` if two or more answers remain saved. In the tested
-one-answer case, a retry uses `null` input to replay the saved answer. If it reaches
-another question, that retry ends `unsupported` because the retained markers
-leave the question's identity ambiguous.
-
-A plain error thrown immediately after the first replayed answer on the final
-resume of a two- or three-question node ended `executor_error`. The checkpoint
-retained just the first answer. Restore published the later question under the
-already answered first ID, so dispatch returned `duplicate`. In the
-three-question control that threw after replaying two answers, restore failed
-without publishing a question. A refusal after reading the first replayed answer
-also exposed the wrong-ID restore in the spike.
 
 Parallel interrupts, repeated child-graph pauses, surface records at ordinal one
 or later, and repeated ID-less requests remain refused with fixed `unsupported`.
@@ -367,6 +347,44 @@ A surface record at ordinal zero retains its existing path. Loop revisits of a
 repeating node, real models and the Python driver remain unmeasured. See the
 [native Node, galaxie Node and Chromium evidence](../../tests/conformance/README.md#several-requests-in-one-node),
 including all three durability modes and reopened IndexedDB at both pauses.
+
+### Keep retries out of asking tasks
+
+Question calls must not be invoked again within one task outside LangGraph's
+normal checkpoint replay on resume. Do not wrap an asking node or a question call
+in `Runnable.withRetry()` or a try/catch retry loop, even for a single question.
+Deterministic questions are insufficient. Ask at most one question in a node with
+a `retryPolicy`, whether set on the node, inherited from `setNodeDefaults` or set
+on the compiled graph itself. Put work that needs retries in a separate node
+after the asking node.
+
+In the [shipped-adapter probes](../../spikes/replay-request-digest/README.md#probe-results)
+under `sync`, `async` and `exit`, a node policy or a try/catch retry continued the
+task's interrupt counter and delivered the second answer to the first question.
+`withRetry()` retried the interrupt itself, so the first question appeared twice
+and the second received an answer without being shown. With one question, both the
+loop and `withRetry()` dropped a new reject and applied the old approval even with
+the author-side ID check. A fallback taken after an error (`withFallbacks`) is
+unmeasured.
+
+Even with one question, a `retryPolicy` cannot recover from the tested error
+immediately after the answer is replayed. The second attempt pauses again and the
+live run ends `unsupported` before using the answer. A fresh restore replayed the
+accepted answer and succeeded after that transient error cleared.
+
+### Restoring after an error
+
+For an otherwise admissible ID-bearing pause, an errored task with zero or one
+saved resume value keeps the bare ID. A pending read fails `unsupported` with
+two or more saved values. Retrying a saved answer sends `null` input, and a further
+interrupt in that retry ends `unsupported` because its identity is ambiguous.
+
+An error before all earlier answers have replayed can shorten the saved list.
+Throwing a plain error immediately after the first replayed answer on the last
+resume of a two- or three-question node ended `executor_error` and left only that
+answer saved. Restore published the later question under the first ID, where
+dispatch returned `duplicate`. The three-question control that threw after two
+replayed answers failed restore without publishing.
 
 ### Replay binding and the author-side check
 
@@ -378,7 +396,9 @@ If a helper becomes a raw `interrupt()` during replay, the raw call receives the
 
 Keep the author refusal uncaught. A scripted broker-bound read still ran after the node caught it. A default JS `ToolNode` turned it into an error message and let the node continue. With `handleToolErrors: false`, the probe ended `unsupported`.
 
-With recovery, a single-question ID refusal leaves the answer accepted in the inbox. Each of three fresh restores retried and refused it again while the ID stayed changed, without re-asking. The user needs a new run to proceed with the new question. Adding the check while sessions are paused would refuse missing IDs, and changing its expected ID would refuse old ones. Changing the check across a paused deployment was unmeasured. Keep old question versions answerable, gate the check by graph or question version, drain paused sessions before changing the check, or plan a start-over path.
+With recovery, a single-question ID refusal leaves the answer accepted in the inbox. Each of three fresh restores retried and refused it again while the ID stayed changed, without re-asking (D7). A refusal at the first replayed answer while answering a later question can restore the later question under the first ID, where dispatch returns `duplicate` (D2).
+
+After reload, an instance created with the saved session ID accepts only `restore()`. The host must create a new session to ask the changed question. The original live instance can still start a new run. Adding the check while sessions are paused would refuse missing IDs, and changing its expected ID would refuse old ones. Changing the check across a paused deployment was unmeasured. Keep old question versions answerable, gate the check by graph or question version, drain paused sessions before changing the check, or plan a start-over path.
 
 ## ID-less interrupts
 
@@ -410,7 +430,7 @@ publication. With recovery, the raw-request answer remains accepted; restore
 retries and fails again. After a second ID-less call in one node is refused, restore fails
 with `executor_error`, leaving the accepted entry intact. Replace these forms with
 `requestInteraction` with complete node config. Several top-level ID-bearing requests
-are supported in a node without a `retryPolicy`, as described above. The [pause-time discriminator spike](../../spikes/langgraph-nodeinterrupt-pause-time/README.md) records **alternative**: P7/P8 break strict parsing or stream parity, P9/P10 lose restore signals, and P12 verifies the complete-config `requestInteraction` replacement; its NodeInterrupt/raw GraphInterrupt outcome is unchanged.
+follow the [retry limits above](#keep-retries-out-of-asking-tasks). The [pause-time discriminator spike](../../spikes/langgraph-nodeinterrupt-pause-time/README.md) records **alternative**: P7/P8 break strict parsing or stream parity, P9/P10 lose restore signals, and P12 verifies the complete-config `requestInteraction` replacement; its NodeInterrupt/raw GraphInterrupt outcome is unchanged.
 
 Every resume value in the latest checkpoint's pending writes is registered through
 `registerRestoredData` before an ID-less pending read returns or resume starts.

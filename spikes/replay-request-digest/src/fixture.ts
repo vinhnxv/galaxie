@@ -10,6 +10,7 @@ import type {
   SessionId,
   Submission,
 } from '@galaxie-ai/core';
+import { RunnableLambda } from '@langchain/core/runnables';
 import {
   Annotation,
   END,
@@ -27,10 +28,12 @@ import {
 } from '../../../packages/adapter-langgraph/src/interaction.js';
 
 export const modes = ['sync', 'async', 'exit'] as const;
+const retryAttempts = 2;
 const session = 'replay-request-digest' as SessionId;
 export const answer = { action: 'submit', payload: { choice: 'yes' } } as const;
 
 export type Mode = (typeof modes)[number];
+export type RetryShape = 'node' | 'defaults' | 'compiled' | 'runnable';
 export type Ask = (value: unknown, config: LangGraphRunnableConfig) => Submission;
 export interface AskSites {
   helper: Ask;
@@ -131,7 +134,7 @@ export function graphFor(
   saver: MemorySaver,
   build: BuildNode,
   candidate?: Candidate,
-  retry = false,
+  retry?: RetryShape,
 ): LangGraphGraph {
   const sites: AskSites = {
     helper: requestInteraction,
@@ -139,16 +142,30 @@ export function graphFor(
     raw: (value) => interrupt<unknown, Submission>(value),
   };
   const run = build(candidate?.wrap(sites) ?? sites);
-  return new StateGraph(Annotation.Root({ answers: Annotation<unknown[]> }))
-    .addNode('questions', async (_, config) => ({ answers: await run(config) }), {
-      ...(retry
-        ? { retryPolicy: { initialInterval: 1, maxAttempts: 2, jitter: false, logWarning: false } }
-        : {}),
-    })
+  const node = async (_state: unknown, config: LangGraphRunnableConfig) => ({
+    answers: await run(config),
+  });
+  const retryPolicy = {
+    initialInterval: 1,
+    maxAttempts: retryAttempts,
+    jitter: false,
+    logWarning: false,
+  };
+  const builder = new StateGraph(Annotation.Root({ answers: Annotation<unknown[]> }));
+  if (retry === 'defaults') builder.setNodeDefaults({ retryPolicy });
+  const graph = builder
+    .addNode(
+      'questions',
+      retry === 'runnable'
+        ? RunnableLambda.from(node).withRetry({ stopAfterAttempt: retryAttempts })
+        : node,
+      retry === 'node' ? { retryPolicy } : undefined,
+    )
     .addEdge(START, 'questions')
     .addEdge('questions', END)
-    .compile({ checkpointer: saver })
-    .withConfig({ durability: mode });
+    .compile({ checkpointer: saver });
+  if (retry === 'compiled') graph.retryPolicy = retryPolicy;
+  return graph.withConfig({ durability: mode });
 }
 
 export function reopenSaver(previous: MemorySaver): MemorySaver {

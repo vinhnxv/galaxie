@@ -62,6 +62,8 @@ pending state and restored-value registration.
 The adapter's [author guidance and limits](../../packages/adapter-langgraph/README.md)
 qualify its feature flags. In particular, parallel interrupts, repeated child
 pauses, later-ordinal surfaces and repeated ID-less requests remain refused.
+Several questions in one top-level node are subject to the
+[adapter retry limits](../../packages/adapter-langgraph/README.md#keep-retries-out-of-asking-tasks).
 Explicit node config is needed across asynchronous work under the browser's
 synchronous context shim; see the tested
 [context rules](../../tests/conformance/README.md#explicit-config-and-context).

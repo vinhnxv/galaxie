@@ -78,7 +78,8 @@ The implementation follow-up must add Node and Chromium conformance cases with n
 ### Shipped implementation evidence (2026-11-14)
 
 The adapter now implements the measured top-level four-field repeated-request
-mapping for nodes without a `retryPolicy`. It required no core contract change.
+mapping under the [adapter retry limits](../../packages/adapter-langgraph/README.md#keep-retries-out-of-asking-tasks).
+It required no core contract change.
 The earlier "implementation pending" statements describe the state at acceptance.
 The [conformance evidence](../../tests/conformance/README.md#several-requests-in-one-node)
 adds one native golden, zero-difference galaxie Node and Chromium comparisons,
@@ -93,13 +94,8 @@ third interaction. Adapter tests also cover three requests, repeated reads, forg
 IDs, missing registration hooks, registration before publication, abort identity,
 invalid requests and the retained surface/parallel/child/ID-less refusals.
 
-The LangGraph 1.5.1 error-marker tests that throw after replaying all committed
-answers retain the bare ID with one saved answer and return `unsupported` on
-pending reads with two saved answers. The zero-answer marker also keeps the
-bare ID. Retrying an already committed single answer uses null input and leaves
-the resume list unchanged. If that retry reaches another question, it fails
-`unsupported`: the same retained error marker and resume count describe both
-the stale answered pause and the new question, so identity is ambiguous.
+The [error and restore rules](../../packages/adapter-langgraph/README.md#restoring-after-an-error)
+cover null-input replay and the refusal of another interrupt during that retry.
 
 ### Replay binding spike (2026-11-28)
 
@@ -108,24 +104,17 @@ The [scripted Node spike](../../spikes/replay-request-digest/README.md) records
 both delivered an earlier answer to a changed question. The envelope prototype
 changed raw `interrupt()` answers and sent binding text to the restored-data hook.
 The sidecar prototype lost bindings across restore, including on a null-input
-retry. All three candidates, including the author-side check, exposed a restore
-ambiguity after refusing the first replayed answer while answering a later
-question. A plain error thrown immediately after the first replayed answer in
-the shipped adapter ended `executor_error` and left only that answer saved.
-Restore showed the second or third question under the first ID, and answering
-it returned `duplicate`. A three-question control that threw after replaying
-two answers failed restore without publication.
+retry. All three candidates, including the author-side check, could restore a
+later question under the first ID after refusing the first replayed answer. A
+plain error at the same point also reproduced the [wrong-ID restore](../../packages/adapter-langgraph/README.md#restoring-after-an-error).
 
-Use at most one question in a node with a `retryPolicy`. In all three durability
-modes, a transient error after the first replayed answer shifted the later
-answer to the first question because the retry continued the interrupt counter,
-even though the questions were deterministic.
+Question calls must not be re-invoked within a task outside normal resume replay.
+An effective `retryPolicy` permits at most one question and can still re-interrupt
+with `unsupported` after an error following the replayed answer. See the
+[adapter retry limits](../../packages/adapter-langgraph/README.md#keep-retries-out-of-asking-tasks).
 
-The author-side echo check refuses a changed question ID before the participating
-node acts on it. It also refused the mismatched ID in the retry probe.
-Changed content under the same ID still receives the old answer. Derive the ID
-from every field whose change must be refused. A node can skip the check by
-skipping the question or by resuming at a raw call, and default tool error
-handling or a catch can continue after a refusal. No request binding ships.
+The [author-side check](../../packages/adapter-langgraph/README.md#replay-binding-and-the-author-side-check)
+refuses a changed question ID before use at participating calls. Changed content
+under the same ID still receives the old answer. No request binding ships.
 [ADR-0034](0034-surfaces-in-multi-pause-sets-and-later-ordinals.md)
 is Proposed and records the verification needed to revisit Q3.
